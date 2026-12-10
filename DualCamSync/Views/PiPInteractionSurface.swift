@@ -11,6 +11,7 @@ struct PiPInteractionSurface: UIViewRepresentable {
     var onPanEnded: (CGSize) -> Void
     var onScaleChanged: (CGFloat) -> Void
     var onScaleEnded: () -> Void
+    var onCancelled: () -> Void
 
     func makeUIView(context: Context) -> TouchView {
         let view = TouchView()
@@ -22,12 +23,13 @@ struct PiPInteractionSurface: UIViewRepresentable {
     func updateUIView(_ view: TouchView, context: Context) {
         view.isUserInteractionEnabled = enabled
         view.callbacks = callbacks
-        if !enabled { view.cancelInteraction() }
+        if !enabled { view.cancelInteraction(notify: true) }
     }
 
     private var callbacks: TouchView.Callbacks {
         .init(onTap: onTap, onPanChanged: onPanChanged, onPanEnded: onPanEnded,
-              onScaleChanged: onScaleChanged, onScaleEnded: onScaleEnded)
+              onScaleChanged: onScaleChanged, onScaleEnded: onScaleEnded,
+              onCancelled: onCancelled)
     }
 
     final class TouchView: UIView {
@@ -37,10 +39,11 @@ struct PiPInteractionSurface: UIViewRepresentable {
             var onPanEnded: (CGSize) -> Void
             var onScaleChanged: (CGFloat) -> Void
             var onScaleEnded: () -> Void
+            var onCancelled: () -> Void
         }
 
         var callbacks = Callbacks(onTap: {}, onPanChanged: { _ in }, onPanEnded: { _ in },
-                                  onScaleChanged: { _ in }, onScaleEnded: {})
+                                  onScaleChanged: { _ in }, onScaleEnded: {}, onCancelled: {})
         private var points: [ObjectIdentifier: CGPoint] = [:]
         private var firstPoint: CGPoint?
         private var pinchDistance: CGFloat?
@@ -68,14 +71,20 @@ struct PiPInteractionSurface: UIViewRepresentable {
             // Cancellation is not a completed gesture: it must never exchange
             // slots or commit a partial drag. A remaining finger keeps its
             // existing scale ownership until it leaves.
-            if points.isEmpty { cancelInteraction() }
+            if points.isEmpty { cancelInteraction(notify: true) }
         }
 
-        func cancelInteraction() {
+        func cancelInteraction(notify: Bool = false) {
+            let hadInteraction = !points.isEmpty || ownership.operation != .pending
             let wasScale = ownership.operation == .scale
             points.removeAll(); firstPoint = nil; pinchDistance = nil; latestTranslation = .zero
             _ = ownership.finishIfAllTouchesEnded(0)
-            if wasScale { callbacks.onScaleEnded() }
+            guard notify, hadInteraction else { return }
+            // updateUIView may be the caller. Defer all SwiftUI state writes.
+            DispatchQueue.main.async { [callbacks] in
+                if wasScale { callbacks.onScaleEnded() }
+                callbacks.onCancelled()
+            }
         }
 
         private func updateOwnership() {

@@ -264,13 +264,20 @@ struct CameraView: View {
                                 in: canvas.size, videoHeightOverWidth: videoAspect)
                         },
                         onScaleChanged: { scale in
+                            // A pinch owns the remainder of this touch cycle;
+                            // never leave the transient one-finger preview offset applied.
+                            ui.pipDragOffset = .zero
                             let start = ui.pipScaleStartWidth ?? ui.pipComposition.widthFraction
                             ui.pipScaleStartWidth = start
                             ui.pipComposition.widthFraction = start * scale
                             ui.pipComposition = ui.pipComposition.clamped(
                             in: canvas.size, videoHeightOverWidth: videoAspect)
                         },
-                        onScaleEnded: { ui.pipScaleStartWidth = nil })
+                        onScaleEnded: { ui.pipScaleStartWidth = nil },
+                        onCancelled: {
+                            ui.pipDragOffset = .zero
+                            ui.pipScaleStartWidth = nil
+                        })
                 }
                 .frame(width: pipSize.width, height: pipSize.height)
                 .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
