@@ -65,7 +65,7 @@ final class ModeARecorderTests: XCTestCase {
 
     private func startEmpty(_ recorder: ModeARecorder) throws {
         try recorder.start(outputSize: (16, 16), layout: .split, audioFormat: nil,
-                           pipPosition: .zero, pipCornerRadiusRatio: 0, hdr: false)
+                           pipComposition: .default, hdr: false)
     }
 
     func testStopWithoutFramesCompletesOnceAndAllowsRestart() throws {

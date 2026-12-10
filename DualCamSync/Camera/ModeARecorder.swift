@@ -215,13 +215,8 @@ final class ModeARecorder: NSObject,
     private var recordingHDR = false
     private var recordingPrimarySlot: CameraSlot = .a
     private var recordingExpectsAudio = false
-    /// 录制开始时的画中画小窗位置（归一化，y 从顶部算；由 CameraManager
-    /// 在 start 时传入，合成帧时传给 VideoCompositor.makePiP —— 保证
-    /// "成片小窗位置 = 录制开始时的预览位置"）
-    private var recordingPipPosition: CGPoint = CGPoint(x: 0.805, y: 0.665)
-    /// 录制开始时的画中画小窗圆角比例（成片圆角 = 小窗宽 × 比例，
-    /// 由 CameraManager 在 start 时传入；0 = 不加圆角）
-    private var recordingPipCornerRadiusRatio: CGFloat = 0
+    /// 录制开始时冻结的统一画中画构图，供 VideoCompositor 按成片画布换算。
+    private var recordingPiPComposition: PiPComposition = .default
     private var sessionStartTime: CMTime?
     private var isWriting = false
     private var audioReady = false
@@ -281,10 +276,7 @@ final class ModeARecorder: NSObject,
     ///   - audioFormat: 麦克风音频格式；**仅用于判断"是否有麦克风"**
     ///     （nil = 无麦克风，启动时直接视为音频就绪）。音轨本身按
     ///     音频首帧的真实 ASBD 创建（见 handleAudioSampleBuffer）。
-    ///   - pipPosition: 画中画小窗位置（归一化 0~1，y 从顶部算），
-    ///     模式A合成时 makePiP 按此摆放非主画面的小窗。
-    ///   - pipCornerRadiusRatio: 成片小窗圆角半径比例（= 预览小窗圆角
-    ///     18pt / 预览小窗宽），保证成片小窗与预览一样是圆角矩形。
+    ///   - pipComposition: 录制开始时冻结的归一化小窗位置、宽度和圆角。
     ///   - hdr: 是否杜比视界录制（true 时采集为 10-bit P010、写入
     ///     HEVC Main10 + HLG/BT.2020 + 自动注入杜比元数据；false 为
     ///     现有 SDR 链路 BT.709）。
@@ -292,8 +284,7 @@ final class ModeARecorder: NSObject,
     func start(outputSize: (width: Int32, height: Int32),
                layout: PreviewLayout,
                audioFormat: (sampleRate: Double, channels: Int)?,
-               pipPosition: CGPoint,
-               pipCornerRadiusRatio: CGFloat,
+               pipComposition: PiPComposition,
                hdr: Bool,
                primarySlot: CameraSlot = .a) throws {
         try mediaQueue.sync {
@@ -389,8 +380,7 @@ final class ModeARecorder: NSObject,
         self.firstHDRFormatA = nil
         self.firstHDRFormatB = nil
         self.didLogHDRInputVerification = false
-        self.recordingPipPosition = pipPosition
-        self.recordingPipCornerRadiusRatio = pipCornerRadiusRatio
+        self.recordingPiPComposition = pipComposition
         self.sessionStartTime = nil
         self.isWriting = false
         self.audioWriterInput = nil
@@ -938,8 +928,7 @@ final class ModeARecorder: NSObject,
                     frameA: swapVisualInputs ? pair.b.buffer : pair.a.buffer,
                     frameB: swapVisualInputs ? pair.a.buffer : pair.b.buffer,
                     layout: recordingLayout, landscape: recordingLandscape,
-                    pipPosition: recordingPipPosition,
-                    pipCornerRadiusRatio: recordingPipCornerRadiusRatio,
+                    pipComposition: recordingPiPComposition,
                     outputWidth: outputSize.width, outputHeight: outputSize.height),
                     let adaptor = pixelAdaptor,
                     adaptor.append(composed, withPresentationTime: pair.a.pts) else {

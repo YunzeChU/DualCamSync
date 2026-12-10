@@ -24,9 +24,7 @@ final class VideoCompositor {
     private var pipMaskCache: (key: String, mask: CIImage)?
 
     /// 合成一帧画面
-    /// - Parameter pipCornerRadiusRatio: 成片小窗圆角半径比例
-    ///   （= 预览小窗圆角 18pt / 预览小窗宽，由 CameraView 录制前写入）。
-    ///   成片圆角 = 成片小窗宽 × ratio，保证与预览圆角视觉等比；传 0 表示不加圆角。
+    /// - Parameter pipComposition: 录制开始时冻结的归一化小窗位置、宽度和圆角。
     /// - 像素格式自适应：输入为 10-bit（P010）时全程在 10-bit 域合成，
     ///   输出同格式 P010 并挂 BT.2020/HLG 附件（杜比链路，不落 8-bit）；
     ///   否则维持现有 BGRA + BT.709（SDR 链路）。
@@ -34,8 +32,7 @@ final class VideoCompositor {
                    frameB: CVPixelBuffer,
                    layout: PreviewLayout,
                    landscape: Bool,
-                   pipPosition: CGPoint,
-                   pipCornerRadiusRatio: CGFloat,
+                   pipComposition: PiPComposition,
                    outputWidth: Int32,
                    outputHeight: Int32) -> CVPixelBuffer? {
         // 杜比判定：输入是否为 10-bit YCbCr（P010 VideoRange / FullRange）
@@ -63,7 +60,7 @@ final class VideoCompositor {
             composed = makeSplit(a: imageA, b: imageB, landscape: landscape, target: target)
         case .pictureInPicture:
             composed = makePiP(main: imageA, pip: imageB, target: target,
-                               pipPosition: pipPosition, cornerRadiusRatio: pipCornerRadiusRatio)
+                               composition: pipComposition)
         }
 
         guard let output = poolPixelBuffer(width: outputWidth, height: outputHeight,
@@ -134,27 +131,23 @@ final class VideoCompositor {
     }
 
     /// 画中画：主画面全屏，副画面悬浮小窗。
-    /// 小窗宽度 = 目标宽 × 0.26、高度按目标画面比例——与预览小窗
-    /// （CameraView.pipWindowSize：宽 = 屏宽 × 0.26、高按画面比例）一致，
-    /// 满足需求"模式A合成时小窗大小与预览框一致"；B 路源画面
+    /// 小窗位置、宽度和圆角都从 CameraView 的统一归一化构图换算；B 路源画面
     /// aspectFill 铺满小窗即完成"上下内容裁切"。
-    /// - Parameter pipPosition: 小窗中心相对目标画面的归一化位置
-    ///   （0~1，y 从**顶部**算——与 SwiftUI 预览坐标一致；CIImage 原点在
-    ///   左下，因此中心 y 需换算为 `(1 - y)`）。录制开始前由 CameraView
-    ///   写入预览小窗实际位置，保证"成片小窗位置 = 录制开始时的预览位置"；
-    ///   位置做了 clamp，保证小窗完整落在画面内。
-    /// - Parameter cornerRadiusRatio: 小窗圆角半径比例（18 / 预览小窗宽）。
+    /// - Parameter composition: 小窗中心相对目标画面的归一化位置（y 从顶部算）、
+    ///   宽度比例与圆角比例。位置/尺寸都在目标画布内 clamp。
     ///   预览小窗是圆角矩形（SwiftUI `.clipShape(RoundedRectangle(18))`），
     ///   成片必须同样圆角才能"预览 = 成片"；Core Image 无路径裁剪，
     ///   用圆角 alpha 遮罩（CIBlendWithAlphaMask）实现。
     private func makePiP(main: CIImage, pip: CIImage, target: CGRect,
-                         pipPosition: CGPoint, cornerRadiusRatio: CGFloat) -> CIImage {
+                         composition: PiPComposition) -> CIImage {
         let mainImage = aspectFill(main, into: target)
-        let subWidth = target.width * 0.26
+        let normalized = composition.clamped(in: target.size,
+                                             videoHeightOverWidth: target.height / target.width)
+        let subWidth = target.width * normalized.widthFraction
         let subHeight = subWidth * (target.height / target.width)
         // 中心点（CIImage 坐标：y 从底部算）
-        let centerX = target.width * min(max(pipPosition.x, 0), 1)
-        let centerY = target.height * (1 - min(max(pipPosition.y, 0), 1))
+        let centerX = target.width * normalized.center.x
+        let centerY = target.height * (1 - normalized.center.y)
         // 保证小窗完整可见（不越出画面边缘）
         let clampedX = min(max(centerX, subWidth / 2), target.width - subWidth / 2)
         let clampedY = min(max(centerY, subHeight / 2), target.height - subHeight / 2)
@@ -164,8 +157,8 @@ final class VideoCompositor {
                              height: subHeight)
         var pipImage = aspectFill(pip, into: subRect)
         // 圆角：与预览小窗视觉一致（半径按小窗宽度等比换算）
-        if cornerRadiusRatio > 0 {
-            let radius = subWidth * cornerRadiusRatio
+        if normalized.cornerRadiusFraction > 0 {
+            let radius = subWidth * normalized.cornerRadiusFraction
             let mask = roundedRectMask(size: subRect.size, cornerRadius: radius)
             // 滤镜输入使用同一坐标系：把 mask（原点 0,0）平移到
             // pipImage.extent（= subRect）的原点，避免圆角错位

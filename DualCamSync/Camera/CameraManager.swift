@@ -183,6 +183,7 @@ final class CameraManager {
     /// 完成回调及收尾提示都绑定本次代际；等待收尾时不允许开始下一段。
     private var finalizeToken = 0
     var recordingElapsed: TimeInterval = 0
+    let recordingStorage = RecordingStorageGuard()
     var interfaceOrientation: UIInterfaceOrientation = .portrait
 
     /// 拍摄地点开关（保存视频时把定位写入视频元数据；需要定位权限）
@@ -203,6 +204,7 @@ final class CameraManager {
 
     var error: CameraError?
     var degradationBanner: String?
+    let microphoneMeter = MicrophoneMeter()
     var pendingVideoURLs: [URL] = RecordingRecoveryStore.recordings()
     private var alreadySavedVideoURLs = RecordingRecoveryStore.savedLocalCopies()
     private var savingVideoURLs: Set<URL> = []
@@ -220,6 +222,8 @@ final class CameraManager {
     // MARK: - 私有配置
 
     private var audioInput: AVCaptureDeviceInput?
+    private var audioMeterOutput: AVCaptureAudioDataOutput?
+    private let audioMeterTap = MicrophoneMeterTap()
     private var didStart = false
     private var elapsedTimer: Timer?
     /// 内存告警等触发的"录制结束后降级目标"（录制中无法立即重配会话）
@@ -344,6 +348,7 @@ final class CameraManager {
     func start() {
         guard !didStart else { return }
         didStart = true
+        startMicrophoneMeter()
 
         isMultiCamSupported = AVCaptureMultiCamSession.isMultiCamSupported
         guard isMultiCamSupported else {
@@ -539,9 +544,11 @@ final class CameraManager {
             applyStabilization()
             applyOrientation()
             try refreshDolbyCapability()
+            attachMicrophoneMeterTapIfPossible()
 
             session.commitConfiguration()
             session.startRunning()
+            startMicrophoneMeter()
             refreshCapabilities()
             // 恢复的对焦锁/曝光锁/曝光补偿在此应用到设备（startRunning 后
             // 设置设备属性不需要重配会话；保证 UI 状态与设备一致——否则
@@ -584,6 +591,9 @@ final class CameraManager {
 
     /// 清空会话：移除全部输入/输出/手动连接（重配前置动作）
     private func teardownSession() {
+        microphoneMeter.stop()
+        audioMeterOutput?.setSampleBufferDelegate(nil, queue: nil)
+        audioMeterOutput = nil
         if let c = previewConnA { session.removeConnection(c) }
         if let c = previewConnB { session.removeConnection(c) }
         previewConnA = nil
@@ -904,6 +914,75 @@ final class CameraManager {
         if input.isMultichannelAudioModeSupported(targetMode) {
             input.multichannelAudioMode = targetMode
         }
+    }
+
+    /// A single lightweight tap reuses the existing microphone input. It is
+    /// optional: capture/encoding takes priority if adding it exceeds the
+    /// current MultiCam budget. Never add another input or reconfigure routing.
+    private func attachMicrophoneMeterTapIfPossible() {
+        guard mode == .dualFiles, let input = audioInput else { return }
+        let ports = input.ports.filter { $0.mediaType == .audio }
+        guard !ports.isEmpty else { return }
+        let movies = [movieOutputA, movieOutputB].compactMap { $0 }
+        func codecSnapshot() -> [[String]] {
+            movies.map { output in
+                var snapshot = output.availableVideoCodecTypes.map(\.rawValue).sorted()
+                if let video = videoConnection(of: output) {
+                    let value = output.outputSettings(for: video)[AVVideoCodecKey]
+                    snapshot.append((value as? AVVideoCodecType)?.rawValue ?? (value as? String) ?? "")
+                }
+                return snapshot
+            }
+        }
+        let originalCodecs = codecSnapshot()
+        let originalAudioMode = input.multichannelAudioMode
+        let output = AVCaptureAudioDataOutput()
+        guard session.canAddOutput(output) else { return }
+        session.addOutputWithNoConnections(output)
+        let connection = AVCaptureConnection(inputPorts: ports, output: output)
+        guard session.canAddConnection(connection) else {
+            session.removeOutput(output)
+            return
+        }
+        session.addConnection(connection)
+        guard session.hardwareCost <= 1, session.systemPressureCost <= 1,
+              input.multichannelAudioMode == originalAudioMode,
+              codecSnapshot() == originalCodecs else {
+            session.removeConnection(connection)
+            session.removeOutput(output)
+            return
+        }
+        output.setSampleBufferDelegate(audioMeterTap, queue: audioMeterTap.queue)
+        audioMeterOutput = output
+    }
+
+    private func startMicrophoneMeter() {
+        microphoneMeter.start { [weak self] in
+            guard let self else {
+                return .init(inputName: nil, sessionRunning: false, interrupted: false,
+                             foreground: false, connections: [])
+            }
+            let route = AVAudioSession.sharedInstance().currentRoute.inputs
+                .map(\.portName).joined(separator: "、")
+            let name = self.audioInput.map { route.isEmpty ? $0.device.localizedName : route }
+            let connections = [self.audioMeterOutput?.connection(with: .audio),
+                               self.audioDataOutput?.connection(with: .audio),
+                               self.movieOutputA?.connection(with: .audio),
+                               self.movieOutputB?.connection(with: .audio)].compactMap { $0 }
+            return .init(inputName: name, sessionRunning: self.session.isRunning,
+                         interrupted: self.session.isInterrupted,
+                         foreground: UIApplication.shared.applicationState == .active,
+                         connections: connections)
+        }
+    }
+
+    /// Restore preview metering only after the writer has released this take.
+    /// During stop-boundary collection/finalization the recorder owns closure.
+    private func restorePreviewAudioMeterIfSafe() {
+        guard mode == .composite, !isRecording, !isFinalizing,
+              session.isRunning, !session.isInterrupted,
+              UIApplication.shared.applicationState == .active else { return }
+        audioDataOutput?.connection(with: .audio)?.isEnabled = true
     }
 
     // MARK: - 模式B：双独立文件（MovieFileOutput）
@@ -1647,18 +1726,9 @@ final class CameraManager {
 
     // MARK: - 录制
 
-    /// 画中画小窗位置（归一化 0~1：小窗中心相对屏宽/屏高的比例，y 从顶部算，
-    /// 与 SwiftUI 预览坐标一致）。录制开始前由 CameraView 写入当前小窗
-    /// 实际位置（默认避让位 + 拖动偏移）；录制中固定不更新——模式A合成时
-    /// VideoCompositor.makePiP 按此位置摆放 B 路小窗，保证"成片小窗位置 =
-    /// 录制开始时的预览位置"。默认值为竖屏默认避让位（右下偏上，距底 190、
-    /// 距右 24，屏 390×844 下中心 ≈ (0.80, 0.66)），录制前总是被覆盖。
-    var pipPosition: CGPoint = CGPoint(x: 0.805, y: 0.665)
-
-    /// 画中画小窗圆角半径比例（= 预览小窗圆角 18pt / 预览小窗宽）。
-    /// 录制开始前由 CameraView 写入，模式A合成时成片小窗圆角
-    /// = 成片小窗宽 × 比例，与预览圆角视觉等比（预览 = 成片）。
-    var pipCornerRadiusRatio: CGFloat = 0
+    /// 录制开始时从 CameraView 复制的统一画中画构图；录制期间冻结。
+    /// 它同时携带归一化位置、尺寸和圆角，避免预览 pt 偏移与成片画布脱节。
+    var pipComposition: PiPComposition = .default
 
     /// 画中画录制的主画面路由。仅供 Mode A 合成时排列视觉输入，
     /// 不会交换物理 A/B 设备、输出连接或帧配对。
@@ -1685,6 +1755,11 @@ final class CameraManager {
         }
         guard !compositeOutputIsHDR || !hdrPipelineVerified || hdrPipelineOK else {
             error = .recordingFailed("HDR 采集格式校验失败，请关闭 HDR 后重试")
+            return
+        }
+        let storageProfile = recordingStorageProfile()
+        if let reason = recordingStorage.reasonToDenyStart(profile: storageProfile) {
+            error = .recordingFailed(reason)
             return
         }
         do {
@@ -1733,13 +1808,17 @@ final class CameraManager {
                 try modeARecorder.start(outputSize: target,
                                         layout: layout,
                                         audioFormat: microphoneAudioFormat(),
-                                        pipPosition: pipPosition,
-                                        pipCornerRadiusRatio: pipCornerRadiusRatio,
+                                        pipComposition: pipComposition,
                                         hdr: compositeOutputIsHDR,
                                         primarySlot: pipPrimarySlot)
             }
             isRecording = true
             isStarting = mode == .composite
+            recordingStorage.start(token: token, profile: storageProfile) { [weak self] token, reason in
+                guard let self, self.finalizeToken == token, self.isRecording else { return }
+                self.showDegradationBanner(reason)
+                self.stopRecording()
+            }
             if !isStarting { startElapsedTimer() }
         } catch {
             stopElapsedTimer()
@@ -1822,6 +1901,7 @@ final class CameraManager {
         isStarting = false
         isFinalizing = false
         applyPendingDowngrade()   // 内存告警等触发的"录制结束后降级"在此闭环
+        restorePreviewAudioMeterIfSafe()
         guard !urls.isEmpty else {
             showDegradationBanner("录制时间过短，未生成可保存的视频，请稍候画面开始录制后再停止")
             return
@@ -1865,6 +1945,7 @@ final class CameraManager {
         isStarting = false
         isFinalizing = false
         applyPendingDowngrade()
+        restorePreviewAudioMeterIfSafe()
         // Retain every existing failed output for explicit export/deletion.
         let recoverableFailures = retainPendingVideos(failedURLs)
         // Save playable completed portions before reporting their real outcome.
@@ -1916,6 +1997,11 @@ final class CameraManager {
     private func saveFinishedVideos(_ urls: [URL], location: CLLocation?,
                                     completion: @escaping ([URL], [URL]) -> Void) {
         let retained = retainPendingVideos(urls)
+        guard recordingStorage.canImport(retained) else {
+            showDegradationBanner("空间不足或暂不可检查，原片已保留在“待保存视频”；释放空间后可重试或导出")
+            completion([], retained)
+            return
+        }
         savingVideoURLs.formUnion(retained)
         PhotoLibrarySaver.saveVideos(at: retained, location: location) { [weak self] saved, failed in
             guard let self else { return }
@@ -1941,6 +2027,10 @@ final class CameraManager {
 
     func retryPendingVideoSaves() {
         guard !isSavingVideos else { return }
+        guard !isRecording, !isFinalizing else {
+            showDegradationBanner("请先结束录制，再重试保存待存视频")
+            return
+        }
         pendingVideoURLs = pendingVideoURLs.filter { FileManager.default.fileExists(atPath: $0.path) }
         let urls = Self.videosEligibleForRetry(pendingVideoURLs, alreadySaved: alreadySavedVideoURLs)
         guard !urls.isEmpty else { return }
@@ -1978,9 +2068,54 @@ final class CameraManager {
     }
 
     private func stopElapsedTimer() {
+        recordingStorage.stop()
         elapsedTimer?.invalidate()
         elapsedTimer = nil
         recordingElapsed = 0
+    }
+
+    func refreshRecordingStorageEstimate() {
+        guard !isRecording, !isFinalizing else { return }
+        recordingStorage.refresh(profile: recordingStorageProfile())
+    }
+
+    private func recordingStorageProfile() -> RecordingStorageProfile {
+        let dimensions = preset.landscapeDimensions
+        let outputs: [RecordingStorageOutput]
+        if mode == .composite {
+            let rate: Int64 = preset == .uhd30 ? 35_000_000 : 12_000_000
+            outputs = [.init(width: Int(dimensions.width), height: Int(dimensions.height),
+                             fps: preset.fps, codec: "hvc1", videoBitRate: rate,
+                             explicitBitRate: true, estimatedAudioBitRate: 128_000,
+                             audioWriteBudget: 16_000)]
+        } else {
+            let audioFormat = microphoneAudioFormat()
+            let channels = max(audioFormat?.channels ?? 2, spatialAudioEnabled ? 6 : 2)
+            let pcmBudget = RecordingStoragePolicy.boundedBytes((audioFormat?.sampleRate ?? 48_000)
+                * Double(channels) * 4)
+            func budget(_ output: AVCaptureMovieFileOutput?, camera: CameraOption?) -> RecordingStorageOutput {
+                let connection = output?.connections.first {
+                    $0.isEnabled && $0.inputPorts.contains { $0.mediaType == .video }
+                }
+                let settings = connection.flatMap { output?.outputSettings(for: $0) } ?? [:]
+                let codecValue = settings[AVVideoCodecKey]
+                let codec = (codecValue as? AVVideoCodecType)?.rawValue
+                    ?? (codecValue as? String) ?? output?.availableVideoCodecTypes.first?.rawValue ?? "unknown"
+                let compression = settings[AVVideoCompressionPropertiesKey] as? [String: Any]
+                let bitrate = (compression?[AVVideoAverageBitRateKey] as? NSNumber)?.int64Value
+                let size = camera.map { CMVideoFormatDescriptionGetDimensions($0.device.activeFormat.formatDescription) }
+                return .init(width: Int(size?.width ?? dimensions.width),
+                             height: Int(size?.height ?? dimensions.height), fps: preset.fps,
+                             codec: codec, videoBitRate: bitrate, explicitBitRate: false,
+                             estimatedAudioBitRate: 1_000_000, audioWriteBudget: max(2 * 1_048_576, pcmBudget))
+            }
+            outputs = [budget(movieOutputA, camera: cameraA), budget(movieOutputB, camera: cameraB)]
+        }
+        let importBytes = savingVideoURLs.reduce(Int64(0)) { sum, url in
+            let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+            return RecordingStoragePolicy.boundedBytes(Double(sum) + Double(max(0, size)))
+        }
+        return .init(outputs: outputs, importReservation: importBytes)
     }
 
     // MARK: - 系统监控（高温/内存）
@@ -2045,7 +2180,23 @@ final class CameraManager {
         observationTokens.append(
             NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification,
                                                    object: nil, queue: .main) { [weak self] _ in
+                self?.microphoneMeter.stop()
+                self?.recordingStorage.stop()
+                self?.audioMeterOutput?.connection(with: .audio)?.isEnabled = false
                 self?.stopRecording()
+            })
+        observationTokens.append(
+            NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification,
+                                                   object: nil, queue: .main) { [weak self] _ in
+                guard let self, self.didStart else { return }
+                self.audioMeterOutput?.connection(with: .audio)?.isEnabled = true
+                self.restorePreviewAudioMeterIfSafe()
+                self.startMicrophoneMeter()
+            })
+        observationTokens.append(
+            NotificationCenter.default.addObserver(forName: AVCaptureSession.interruptionEndedNotification,
+                                                   object: session, queue: .main) { [weak self] _ in
+                self?.restorePreviewAudioMeterIfSafe()
             })
         // 会话被中断（如来电）→ 停止并保存
         observationTokens.append(

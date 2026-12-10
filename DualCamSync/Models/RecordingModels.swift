@@ -101,6 +101,63 @@ enum CameraSlot: String, CaseIterable, Identifiable {
     var displayName: String { rawValue }
 }
 
+/// 画中画构图的单一归一化来源。中心点相对预览/成片画布（y 从顶部算），
+/// 宽度相对画布宽；高度按各自画布的视频比例推导，因此横竖屏、预览与成片
+/// 都使用同一份位置、尺寸和圆角语义，而不依赖屏幕 pt 偏移。
+struct PiPComposition: Equatable {
+    static let minimumWidthFraction: CGFloat = 0.18
+    static let maximumWidthFraction: CGFloat = 0.42
+    static let edgeInset: CGFloat = 8
+
+    var center: CGPoint
+    var widthFraction: CGFloat
+    var cornerRadiusFraction: CGFloat
+
+    static let `default` = PiPComposition(center: CGPoint(x: 0.22, y: 0.20),
+                                          widthFraction: 0.26,
+                                          cornerRadiusFraction: 18 / 101)
+
+    func size(in canvas: CGSize, videoHeightOverWidth: CGFloat) -> CGSize {
+        let width = canvas.width * widthFraction
+        return CGSize(width: width, height: width * videoHeightOverWidth)
+    }
+
+    func clamped(in canvas: CGSize, videoHeightOverWidth: CGFloat) -> PiPComposition {
+        guard canvas.width > 0, canvas.height > 0 else { return self }
+        let width = min(max(widthFraction, Self.minimumWidthFraction), Self.maximumWidthFraction)
+        let window = CGSize(width: canvas.width * width,
+                            height: canvas.width * width * videoHeightOverWidth)
+        let minX = (window.width / 2 + Self.edgeInset) / canvas.width
+        let maxX = 1 - minX
+        let minY = (window.height / 2 + Self.edgeInset) / canvas.height
+        let maxY = 1 - minY
+        return PiPComposition(center: CGPoint(x: min(max(center.x, minX), maxX),
+                                             y: min(max(center.y, minY), maxY)),
+                              widthFraction: width,
+                              cornerRadiusFraction: cornerRadiusFraction)
+    }
+}
+
+/// PiP 手势的纯触摸归属状态。两指一旦进入缩放，直到所有手指离开都不会
+/// 回退为单指拖动或轻点，避免 pinch 结束时遗留 pan/tap 回调。
+struct PiPTouchOwnership: Equatable {
+    enum Operation: Equatable { case pending, pan, scale }
+    private(set) var operation: Operation = .pending
+
+    mutating func update(touchCount: Int, translationMagnitude: CGFloat) -> Operation {
+        if touchCount >= 2 { operation = .scale }
+        else if operation == .pending && translationMagnitude >= 12 { operation = .pan }
+        return operation
+    }
+
+    mutating func finishIfAllTouchesEnded(_ touchCount: Int) -> Operation? {
+        guard touchCount == 0 else { return nil }
+        let finished = operation
+        operation = .pending
+        return finished
+    }
+}
+
 // MARK: - 降级选择纯函数（CameraManager.ensurePresetSupported 的纯逻辑封装）
 // 语义与生产内联逻辑一致：按声明顺序（4K30 → 1080P60 → 1080P30，从高到低）
 // 取第一个 supports 判定为 true 的档位；全部不可用时返回 nil（保持原档位）。
