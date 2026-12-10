@@ -20,6 +20,8 @@ iOS 原生双摄像头同时录制 App（SwiftUI + `AVCaptureMultiCamSession` + 
 
 冻结的产品基线为 `49f0ac5`，对应 [CI 43023968187](https://github.com/YunzeChU/DualCamSync/actions/runs/43023968187)：41 项 XCTest、设备 Release 构建和 IPA 打包均通过，交付 artifact 为 [13856596856](https://github.com/YunzeChU/DualCamSync/actions/runs/43023968187/artifacts/13856596856)。本次文档更新不会改变该产品基线；安装包以同包的 `build-provenance.json` 记录的 commit、run ID 和 build 为准。完整结项范围见 [CLOSEOUT.md](CLOSEOUT.md) 与 [VERIFICATION.md](VERIFICATION.md)。
 
+当前工作区中的录制收尾、保存恢复与小窗交换修订不属于 `49f0ac5` 的已验收历史记录，尚待独立构建和真机验证；不能据此更新上述结项结论。
+
 ---
 
 ## 功能一览
@@ -27,7 +29,7 @@ iOS 原生双摄像头同时录制 App（SwiftUI + `AVCaptureMultiCamSession` + 
 | 功能 | 说明 |
 |---|---|
 | 任意双镜头组合 | 广角+超广角、广角+长焦、前置+后置…均可，运行时探测硬件能力，不支持的组合自动置灰 |
-| 双路实时预览 | 分屏（竖屏上下/横屏左右）/ 画中画（主全屏+副窗），一键切换；**PIP 小窗可拖动**、默认位置在左上角（竖屏顶 60/左 16，横屏顶 24/左 24） |
+| 双路实时预览 | 分屏（竖屏上下/横屏左右）/ 画中画（主全屏+副窗），一键切换；画中画中**轻点小窗交换主副画面**，拖动小窗仅调整位置；默认位置在左上角（竖屏顶 60/左 16，横屏顶 24/左 24） |
 | 每路独立控制 | 对焦锁定、曝光锁定、曝光补偿滑块（A/B 两路独立，互不影响） |
 | 分辨率/帧率 | 4K30 / 1080P60 / 1080P30，全局统一，不支持档位自动置灰并自动降级（4K60 档已移除：多摄双路 4K60 超出带宽限制） |
 | 10-bit HDR / HEVC | 依据当前镜头组合、档位和多摄能力选择 HLG 10-bit 格式；合成模式使用 P010 + HEVC Main10，双文件模式使用公开 HEVC。任一路不具备可用条件时，界面会明确置灰或回退 SDR |

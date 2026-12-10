@@ -203,6 +203,14 @@ final class CameraManager {
 
     var error: CameraError?
     var degradationBanner: String?
+    var pendingVideoURLs: [URL] = RecordingRecoveryStore.recordings()
+    private var alreadySavedVideoURLs = RecordingRecoveryStore.savedLocalCopies()
+    private var savingVideoURLs: Set<URL> = []
+    var isSavingVideos: Bool { !savingVideoURLs.isEmpty }
+    var hasVideosToRetry: Bool {
+        !Self.videosEligibleForRetry(pendingVideoURLs, alreadySaved: alreadySavedVideoURLs).isEmpty
+    }
+    func isAlreadySavedVideo(_ url: URL) -> Bool { alreadySavedVideoURLs.contains(url) }
 
     var hasError: Bool {
         get { error != nil }
@@ -1652,6 +1660,10 @@ final class CameraManager {
     /// = 成片小窗宽 × 比例，与预览圆角视觉等比（预览 = 成片）。
     var pipCornerRadiusRatio: CGFloat = 0
 
+    /// 画中画录制的主画面路由。仅供 Mode A 合成时排列视觉输入，
+    /// 不会交换物理 A/B 设备、输出连接或帧配对。
+    var pipPrimarySlot: CameraSlot = .a
+
     /// 开始录制：按当前布局/方向/规格启动对应录制器
     func startRecording() {
         guard !isRecording, !isFinalizing else {
@@ -1723,7 +1735,8 @@ final class CameraManager {
                                         audioFormat: microphoneAudioFormat(),
                                         pipPosition: pipPosition,
                                         pipCornerRadiusRatio: pipCornerRadiusRatio,
-                                        hdr: compositeOutputIsHDR)
+                                        hdr: compositeOutputIsHDR,
+                                        primarySlot: pipPrimarySlot)
             }
             isRecording = true
             isStarting = mode == .composite
@@ -1747,16 +1760,19 @@ final class CameraManager {
         switch mode {
         case .dualFiles: modeBRecorder.stop()
         case .composite:
-            // 先停两路视频 + 音频数据输出连接（源头断流）：不再派发新样本，
-            // 让 recorder.stop() 的"排空已入队帧"有界可完成——
-            // 若先置 isRecording=false 直接收尾，队列里已入队的末尾帧
-            // 会被丢弃，成片结尾缺帧（真机"最后几秒定格/没录上"）；
-            // 若不断流就排空，合成慢时新帧无限入队，sync 可能永不返回。
-            // 预览层连接独立，不受影响；下次录制 startRecording 重新 enable。
-            compositeVideoConnA?.isEnabled = false
-            compositeVideoConnB?.isEnabled = false
-            audioDataOutput?.connection(with: .audio)?.isEnabled = false
-            modeARecorder.stop()
+            let stopTime = session.synchronizationClock.map { CMClockGetTime($0) }
+            let token = finalizeToken
+            let connectionA = compositeVideoConnA
+            let connectionB = compositeVideoConnB
+            let audioConnection = audioDataOutput?.connection(with: .audio)
+            // Keep capture alive until the recorder has observed both routes at
+            // the requested stop PTS, then close this take's exact connections.
+            modeARecorder.stop(atSourceTime: stopTime) { [weak self] in
+                guard let self, self.finalizeToken == token else { return }
+                connectionA?.isEnabled = false
+                connectionB?.isEnabled = false
+                audioConnection?.isEnabled = false
+            }
         }
         let token = finalizeToken
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
@@ -1800,33 +1816,34 @@ final class CameraManager {
     ///   （防"超时兜底复位后旧回调到达"破坏新录制状态机）
     private func handleRecordingFinished(urls: [URL], token: Int) {
         guard token == finalizeToken else { return }
+        disableCompositeCaptureConnections()
         stopElapsedTimer()
         isRecording = false
         isStarting = false
         isFinalizing = false
         applyPendingDowngrade()   // 内存告警等触发的"录制结束后降级"在此闭环
-        guard !urls.isEmpty else { return }
+        guard !urls.isEmpty else {
+            showDegradationBanner("录制时间过短，未生成可保存的视频，请稍候画面开始录制后再停止")
+            return
+        }
         // 保存前取"10 分钟内新鲜"的定位；requestLocationIfNeeded 异步刷新
         // 是给下一段录制预热的（外部审查 P4：先请求后立即保存会写入 nil/旧值）
         let location = includeLocation ? freshLocation() : nil
         if includeLocation { requestLocationIfNeeded() }
         let locationMissing = includeLocation && location == nil
-        PhotoLibrarySaver.saveVideos(at: urls,
-                                     location: location) { [weak self] savedURLs, failedURLs in
+        saveFinishedVideos(urls, location: location) { [weak self] savedURLs, failedURLs in
             guard let self else { return }
-            if failedURLs.isEmpty {
+            if savedURLs.isEmpty && failedURLs.isEmpty {
+                self.error = .recordingFailed("录制文件已不存在，未能保存视频，请重新录制")
+            } else if failedURLs.isEmpty {
                 self.showDegradationBanner("已保存 \(savedURLs.count) 段视频到相册"
                     + (locationMissing ? "（本段未获取到拍摄地点，未写入）" : ""))
             } else if savedURLs.isEmpty {
                 self.error = .recordingFailed(
-                    "视频保存失败，文件位于 \(failedURLs.map(\.lastPathComponent).joined(separator: "、"))（临时目录）")
+                    "视频尚未存入相册，已保留在“待保存视频”，可重试保存或导出")
             } else {
                 self.showDegradationBanner(
-                    "已保存 \(savedURLs.count) 段；另有 \(failedURLs.count) 段保存失败")
-            }
-            // 仅删除"保存成功"的临时文件；失败文件保留在临时目录，便于手动找回
-            for url in savedURLs {
-                try? FileManager.default.removeItem(at: url)
+                    "已保存 \(savedURLs.count) 段；另有 \(failedURLs.count) 段保留在“待保存视频”")
             }
         }
     }
@@ -1834,8 +1851,7 @@ final class CameraManager {
     /// 录制失败收尾：先保存一路可能已成功的文件，再上报错误
     /// - Parameters:
     ///   - successURLs: 已成功完成的文件（保存到相册后删除临时文件）
-    ///   - failedURLs: 失败文件（保留在临时目录，错误提示带上路径；
-    ///     系统 tmp 目录会在适当时候自动回收，不手动删除防误删）
+    ///   - failedURLs: 失败文件；现存文件移到恢复目录并提供导出/删除入口。
     private func handleRecordingFailed(_ err: Error,
                                        successURLs: [URL] = [],
                                        failedURLs: [URL] = [],
@@ -1843,37 +1859,113 @@ final class CameraManager {
         // 录制器回调带代际：不等于当前 finalizeToken 的迟到回调忽略；
         // runtimeError 通知等系统事件不带 token（token = nil）总是处理。
         if let token, token != finalizeToken { return }
+        disableCompositeCaptureConnections()
         stopElapsedTimer()
         isRecording = false
         isStarting = false
         isFinalizing = false
         applyPendingDowngrade()
-        // 模式B一路失败、另一路成功：成功文件仍保存到相册（不丢弃）
+        // Retain every existing failed output for explicit export/deletion.
+        let recoverableFailures = retainPendingVideos(failedURLs)
+        // Save playable completed portions before reporting their real outcome.
         if !successURLs.isEmpty {
             let location = includeLocation ? freshLocation() : nil
             if includeLocation { requestLocationIfNeeded() }   // 为下一段录制预热定位
-            let locationMissing = includeLocation && location == nil
-            PhotoLibrarySaver.saveVideos(at: successURLs,
-                                         location: location) { [weak self] savedURLs, savedFailed in
+            saveFinishedVideos(successURLs, location: location) { [weak self] savedURLs, savedFailed in
                 guard let self else { return }
-                if savedFailed.isEmpty {
-                    self.showDegradationBanner("一路录制失败；成功的一段已保存到相册"
-                        + (locationMissing ? "（本段未获取到拍摄地点，未写入）" : ""))
-                } else {
-                    self.showDegradationBanner("一路录制失败；成功的一段也未能保存，文件位于临时目录")
-                }
-                for url in savedURLs {
-                    try? FileManager.default.removeItem(at: url)
+                self.error = .recordingFailed(Self.recordingFailureMessage(
+                    description: err.localizedDescription, savedCount: savedURLs.count,
+                    pendingCount: savedFailed.count + recoverableFailures.count))
+            }
+            return
+        }
+        error = .recordingFailed(Self.recordingFailureMessage(
+            description: err.localizedDescription, savedCount: 0,
+            pendingCount: recoverableFailures.count))
+    }
+
+    static func recordingFailureMessage(description: String, savedCount: Int, pendingCount: Int) -> String {
+        // A writer may report a capture failure after successfully finalizing
+        // part of a take. Never repeat a blanket "not saved" claim in that case.
+        let detail = savedCount > 0
+            ? description.replacingOccurrences(of: "本段未保存", with: "录制提前结束")
+                .replacingOccurrences(of: "本段未能保存", with: "录制提前结束")
+            : description
+        var message = detail
+        if savedCount > 0 { message += "；已有 \(savedCount) 段可用视频保存到相册" }
+        if pendingCount > 0 { message += "；另有 \(pendingCount) 段保留在“待保存视频”，可重试或导出" }
+        return message
+    }
+
+    private func disableCompositeCaptureConnections() {
+        guard mode == .composite else { return }
+        compositeVideoConnA?.isEnabled = false
+        compositeVideoConnB?.isEnabled = false
+        audioDataOutput?.connection(with: .audio)?.isEnabled = false
+    }
+
+    @discardableResult
+    private func retainPendingVideos(_ urls: [URL]) -> [URL] {
+        let retained = RecordingRecoveryStore.preserve(urls)
+        pendingVideoURLs = Array(Set(pendingVideoURLs + retained))
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        RecordingRecoveryStore.remember(pendingVideoURLs)
+        return retained
+    }
+
+    private func saveFinishedVideos(_ urls: [URL], location: CLLocation?,
+                                    completion: @escaping ([URL], [URL]) -> Void) {
+        let retained = retainPendingVideos(urls)
+        savingVideoURLs.formUnion(retained)
+        PhotoLibrarySaver.saveVideos(at: retained, location: location) { [weak self] saved, failed in
+            guard let self else { return }
+            self.savingVideoURLs.subtract(retained)
+            self.alreadySavedVideoURLs.formUnion(saved)
+            RecordingRecoveryStore.rememberSavedLocalCopies(self.alreadySavedVideoURLs)
+            for url in saved {
+                // A deletion failure leaves a recoverable local file and must
+                // stay visible rather than silently leak storage.
+                do {
+                    try FileManager.default.removeItem(at: url)
+                    self.pendingVideoURLs.removeAll { $0 == url }
+                    self.alreadySavedVideoURLs.remove(url)
+                } catch {
+                    self.showDegradationBanner("视频已存入相册；本地副本仍保留，可在“待保存视频”中导出或删除")
                 }
             }
+            RecordingRecoveryStore.remember(self.pendingVideoURLs)
+            RecordingRecoveryStore.rememberSavedLocalCopies(self.alreadySavedVideoURLs)
+            completion(saved, failed)
         }
-        // 错误提示附带失败文件路径（便于用户手动找回）
-        var message = err.localizedDescription
-        if !failedURLs.isEmpty {
-            message += "；未保存文件位于临时目录："
-                + failedURLs.map(\.lastPathComponent).joined(separator: "、")
+    }
+
+    func retryPendingVideoSaves() {
+        guard !isSavingVideos else { return }
+        pendingVideoURLs = pendingVideoURLs.filter { FileManager.default.fileExists(atPath: $0.path) }
+        let urls = Self.videosEligibleForRetry(pendingVideoURLs, alreadySaved: alreadySavedVideoURLs)
+        guard !urls.isEmpty else { return }
+        saveFinishedVideos(urls, location: nil) { [weak self] saved, failed in
+            self?.showDegradationBanner(failed.isEmpty
+                ? "已保存 \(saved.count) 段视频到相册"
+                : "已保存 \(saved.count) 段；仍有 \(failed.count) 段未保存，可检查相册权限或导出文件")
         }
-        error = .recordingFailed(message)
+    }
+
+    func discardPendingVideo(_ url: URL) {
+        guard !savingVideoURLs.contains(url), pendingVideoURLs.contains(url) else { return }
+        do {
+            if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+            pendingVideoURLs.removeAll { $0 == url }
+            alreadySavedVideoURLs.remove(url)
+            RecordingRecoveryStore.remember(pendingVideoURLs)
+            RecordingRecoveryStore.rememberSavedLocalCopies(alreadySavedVideoURLs)
+        } catch {
+            self.error = .recordingFailed("无法删除本地视频：\(error.localizedDescription)")
+        }
+    }
+
+    static func videosEligibleForRetry(_ urls: [URL], alreadySaved: Set<URL>) -> [URL] {
+        urls.filter { !alreadySaved.contains($0) }
     }
 
     private func startElapsedTimer() {
@@ -1911,13 +2003,9 @@ final class CameraManager {
             // 内存告警几乎总在录制中触发；此时先停止录制并保存当前成片，
             // 再把降级挂起，等录制收尾（isRecording=false）后统一重配到 1080P30。
             showDegradationBanner("内存压力较大：已停止录制，结束后自动降级到 1080P30")
-            if isRecording {
-                pendingDowngrade = .hd30
-                stopRecording()
-            } else if preset != .hd30 {
-                preset = .hd30
-                applyConfiguration()
-            }
+            pendingDowngrade = .hd30
+            if isRecording { stopRecording() }
+            applyPendingDowngrade()
         case .critical:
             showDegradationBanner("内存不足，已停止录制")
             stopRecording()
@@ -1928,11 +2016,13 @@ final class CameraManager {
 
     /// 录制收尾后执行挂起的降级（内存告警场景）
     private func applyPendingDowngrade() {
+        guard !isRecording, !isFinalizing else { return }
         guard let target = pendingDowngrade else { return }
         pendingDowngrade = nil
         guard preset != target else { return }
         preset = target
         applyConfiguration()
+        persistSettings()
     }
 
     private func showDegradationBanner(_ text: String) {

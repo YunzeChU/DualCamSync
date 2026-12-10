@@ -13,8 +13,13 @@ import UIKit
 final class CameraUIState {
     var showingFunction = false
     var showingSettings = false
+    var showingPendingRecordings = false
     var pipOffset = CGSize.zero
     var pipDragOffset = CGSize.zero
+    /// 本次手势曾越过拖动阈值；即使拖回起点也绝不能被当成轻点交换。
+    var pipDragExceededTapThreshold = false
+    /// 只改变展示/成片构图的主副顺序；绝不交换 AVCapture 的物理 A/B 输入。
+    var pipShowsA = false
 }
 
 /// 主界面：双摄预览 + 液态玻璃控制层
@@ -53,6 +58,11 @@ struct CameraView: View {
 
                 // 录制中红色计时（顶部居中）
                 recordingTimerView()
+
+                if !camera.pendingVideoURLs.isEmpty {
+                    pendingRecordingsButton()
+                        .zIndex(8)
+                }
 
                 // 功能面板（液态玻璃二级菜单，从功能键所在侧弹出）
                 if ui.showingFunction {
@@ -135,6 +145,12 @@ struct CameraView: View {
                 .compactMap { $0 }
                 .joined(separator: "\n"))
         }
+        .sheet(isPresented: Binding(
+            get: { ui.showingPendingRecordings },
+            set: { ui.showingPendingRecordings = $0 }
+        )) {
+            PendingRecordingsView(camera: camera)
+        }
         .environment(camera)
     }
 
@@ -177,11 +193,15 @@ struct CameraView: View {
     @ViewBuilder
     private func previewArea(geo: GeometryProxy, isLandscape: Bool) -> some View {
         ZStack {
-            // A 路：画中画占满全屏；分屏占左/上半。
+            // 画中画只交换展示路由，不重配物理相机输入，避免切换时黑闪。
+            let primarySlot: CameraSlot = ui.pipShowsA ? .b : .a
+            let pipSlot: CameraSlot = ui.pipShowsA ? .a : .b
+
+            // 主路：画中画占满全屏；分屏仍固定 A 在左/上半。
             // 分屏必须显式对齐（竖屏 top / 横屏 leading）：ZStack 默认居中，
             // 不对齐时 A 会浮在垂直/水平中间，与 B 重叠（用户实测"上面的画面
             // 被下面的遮挡一部分 + 屏幕最顶上黑色"正是 A 未对齐所致）。
-            previewSlot(.a)
+            previewSlot(camera.layout == .pictureInPicture ? primarySlot : .a)
                 .frame(width: slotAWidth(geo, isLandscape),
                        height: slotAHeight(geo, isLandscape))
                 .frame(maxWidth: .infinity, maxHeight: .infinity,
@@ -189,7 +209,7 @@ struct CameraView: View {
                            ? .center
                            : (isLandscape ? .leading : .top))
             if camera.layout == .pictureInPicture {
-                // 画中画：B 悬浮右下角，可拖动
+                // 画中画：副路悬浮，可轻点交换主副路、拖动调整位置。
                 // 手势必须挂在**外层可交互容器**上：PreviewLayerView 的底层
                 // UIView（PreviewContainerView）设了 isUserInteractionEnabled=false
                 // （为修"按键点不动"），UIKit hit-test 直接跳过该区域，SwiftUI
@@ -198,7 +218,7 @@ struct CameraView: View {
                 // 纯显示，手势挂在外层 ZStack，.contentShape 显式声明命中区域。
                 let pipSize = pipWindowSize(geo, isLandscape)
                 ZStack {
-                    previewSlot(.b)
+                    previewSlot(pipSlot)
                         .allowsHitTesting(false)
                 }
                 .frame(width: pipSize.width, height: pipSize.height)
@@ -210,19 +230,43 @@ struct CameraView: View {
                 .padding(20)
                 .gesture(
                     // 录制中禁用拖动：成片小窗位置 = 录制开始位置（拍后固定）
-                    camera.isRecording ? nil :
-                    DragGesture()
+                    canInteractWithPiP ?
+                    DragGesture(minimumDistance: 0)
                         .onChanged { value in
                             ui.pipDragOffset = value.translation
+                            if !ui.pipDragExceededTapThreshold,
+                               !isPiPTap(value.translation) {
+                                ui.pipDragExceededTapThreshold = true
+                            }
                         }
                         .onEnded { value in
-                            ui.pipOffset = CGSize(
-                                width: ui.pipOffset.width + value.translation.width,
-                                height: ui.pipOffset.height + value.translation.height)
+                            let shouldSwap = !ui.pipDragExceededTapThreshold
                             ui.pipDragOffset = .zero
-                            clampPipOffset(to: geo.size, window: pipSize, isLandscape: isLandscape)
-                        }
+                            ui.pipDragExceededTapThreshold = false
+                            if shouldSwap {
+                                withAnimation(.easeInOut(duration: 0.22)) {
+                                    ui.pipShowsA.toggle()
+                                }
+                            } else {
+                                ui.pipOffset = CGSize(
+                                    width: ui.pipOffset.width + value.translation.width,
+                                    height: ui.pipOffset.height + value.translation.height)
+                                clampPipOffset(to: geo.size, window: pipSize, isLandscape: isLandscape)
+                            }
+                        } : nil
                 )
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("副画面：\(pipSlot.displayName) 路")
+                .accessibilityHint(canInteractWithPiP
+                    ? "轻点交换主副画面；拖动可移动小窗"
+                    : "录制或保存期间不可交换或移动小窗")
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction(named: "交换主副画面") {
+                    guard canInteractWithPiP else { return }
+                    withAnimation(.easeInOut(duration: 0.22)) {
+                        ui.pipShowsA.toggle()
+                    }
+                }
                 .frame(maxWidth: .infinity, maxHeight: .infinity,
                        alignment: .topLeading)
                 // 默认位置在左上角（用户要求）：竖屏顶 60/左 16、
@@ -304,6 +348,18 @@ struct CameraView: View {
         ui.pipOffset.height = min(max(ui.pipOffset.height, minOY), maxOY)
     }
 
+    /// Tap 和拖动共用同一个最小距离为零的手势，避免两个识别器竞争导致
+    /// 拖动结束后又误触发交换。12pt 以下视为轻点。
+    private func isPiPTap(_ translation: CGSize) -> Bool {
+        hypot(translation.width, translation.height) < 12
+    }
+
+    /// 与手势和无障碍操作共用同一个状态门槛，避免录制刚启动或收尾时
+    /// 预览构图被改写，造成成片与开始时预览不一致。
+    private var canInteractWithPiP: Bool {
+        !camera.isRecording && !camera.isStarting && !camera.isFinalizing
+    }
+
     /// 单路预览：纯显示容器（不拦截触摸、无镜头角标）
     /// 预览层由 CameraManager 在 init 中一次性创建并持有（永不重建，
     /// 见 CameraManager.applyConfiguration 注释），本视图只负责把它
@@ -351,6 +407,7 @@ struct CameraView: View {
                             // 成片小窗 = 录制开始时的预览（位置 + 圆角一致）
                             camera.pipPosition = currentPipNormalizedPosition(geo: geo, isLandscape: isLandscape)
                             camera.pipCornerRadiusRatio = 18 / pipWindowSize(geo, isLandscape).width
+                            camera.pipPrimarySlot = ui.pipShowsA ? .b : .a
                             camera.startRecording()
                         }
                     }
@@ -385,6 +442,7 @@ struct CameraView: View {
                             // 成片小窗 = 录制开始时的预览（位置 + 圆角一致）
                             camera.pipPosition = currentPipNormalizedPosition(geo: geo, isLandscape: isLandscape)
                             camera.pipCornerRadiusRatio = 18 / pipWindowSize(geo, isLandscape).width
+                            camera.pipPrimarySlot = ui.pipShowsA ? .b : .a
                             camera.startRecording()
                         }
                     }
@@ -424,6 +482,23 @@ struct CameraView: View {
         .allowsHitTesting(false)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .padding(.top, max(Self.topSafeInset() + 8, 14))
+    }
+
+    /// 相册保存失败时的可见恢复入口；不遮挡录制计时，也不拦截预览手势。
+    private func pendingRecordingsButton() -> some View {
+        Button {
+            ui.showingPendingRecordings = true
+        } label: {
+            Label("待保存 \(camera.pendingVideoURLs.count)", systemImage: "tray.and.arrow.down.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .glassCapsule()
+        }
+        .accessibilityLabel("有 \(camera.pendingVideoURLs.count) 段待保存视频")
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .padding(.top, max(Self.topSafeInset() + 8, 14))
+        .padding(.trailing, 16)
     }
 
     /// 从窗口读取真实顶部安全区（灵动岛/刘海高度）

@@ -5,48 +5,98 @@ import Foundation
 final class ModeBRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
     private var outputA: AVCaptureMovieFileOutput?
     private var outputB: AVCaptureMovieFileOutput?
-    private let finishLock = NSLock()
+    // Framework calls and their completion processing share one execution domain.
+    // A stop from the old segment must finish before outputs can be reused.
+    private let recordingQueue = DispatchQueue(label: "com.dualcamsync.dual-recording")
     private var active: Context?
+    struct CompletionResult {
+        let successURLs: [URL]
+        let failedURLs: [URL]
+        let error: Error?
+    }
+    struct CompletionEvent {
+        let peerToStop: Int?
+        let result: CompletionResult?
+    }
+    /// Per-segment bookkeeping, independent of delegate arrival order. A stale URL
+    /// or duplicate callback cannot finish a route twice or stop a reused output.
+    struct CompletionState {
+        let urls: [URL]
+        private var completed = Set<Int>()
+        private var successful = Set<Int>()
+        private var firstError: Error?
+
+        init(urls: [URL]) { self.urls = urls }
+
+        mutating func abort(error: Error) {
+            if firstError == nil { firstError = error }
+        }
+
+        mutating func finish(index: Int, url: URL, error: Error?) -> CompletionEvent? {
+            guard urls.indices.contains(index), urls[index] == url,
+                  completed.insert(index).inserted else { return nil }
+            var peerToStop: Int?
+            if ModeBRecorder.recordingSucceeded(error: error) {
+                successful.insert(index)
+            } else {
+                if firstError == nil { firstError = error }
+                let peer = 1 - index
+                // Once both outputs finished, active may be replaced by a new
+                // segment. Never send stop to the already-finished peer then.
+                if !completed.contains(peer) { peerToStop = peer }
+            }
+            guard completed.count == urls.count else {
+                return .init(peerToStop: peerToStop, result: nil)
+            }
+            let successURLs = urls.enumerated().compactMap {
+                successful.contains($0.offset) ? $0.element : nil
+            }
+            return .init(peerToStop: nil,
+                         result: .init(successURLs: successURLs,
+                                       failedURLs: urls.filter { !successURLs.contains($0) },
+                                       error: firstError))
+        }
+    }
     private final class Context {
         let outputs: [AVCaptureMovieFileOutput]
         let urls: [URL]
         let finished: (([URL]) -> Void)?
         let failed: ((Error, [URL], [URL]) -> Void)?
-        var completed = Set<Int>()
-        var successful = Set<Int>()
-        var error: Error?
+        var completion: CompletionState
         init(outputs: [AVCaptureMovieFileOutput], urls: [URL],
              finished: (([URL]) -> Void)?, failed: ((Error, [URL], [URL]) -> Void)?) {
             self.outputs = outputs
             self.urls = urls
             self.finished = finished
             self.failed = failed
+            self.completion = CompletionState(urls: urls)
         }
     }
     /// 开始时捕获，调用方必须在 start 前设置。
     var onFinished: (([URL]) -> Void)?
     var onError: ((Error, [URL], [URL]) -> Void)?
     var isRecording: Bool {
-        finishLock.lock()
-        defer { finishLock.unlock() }
-        return active != nil
+        recordingQueue.sync { active != nil }
     }
     func attach(outputA: AVCaptureMovieFileOutput, outputB: AVCaptureMovieFileOutput) {
-        self.outputA = outputA
-        self.outputB = outputB
+        recordingQueue.sync {
+            self.outputA = outputA
+            self.outputB = outputB
+        }
     }
     func detach() {
-        outputA = nil
-        outputB = nil
+        recordingQueue.sync {
+            outputA = nil
+            outputB = nil
+        }
         // active 保留旧输出，直到其真实回调完成。
     }
     func start() throws {
+        try recordingQueue.sync {
         guard let outputA, let outputB else {
             throw CameraError.recordingFailed("录制输出未就绪，请重新选择镜头组合")
         }
-        finishLock.lock()
         guard active == nil, !outputA.isRecording, !outputB.isRecording else {
-            finishLock.unlock()
             throw CameraError.recordingFailed("上一段视频仍在收尾，请稍候")
         }
         let id = UUID().uuidString
@@ -54,23 +104,21 @@ final class ModeBRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
         let urls = ["A", "B"].map { dir.appendingPathComponent("DCS_\(id)_\($0).mp4") }
         active = Context(outputs: [outputA, outputB], urls: urls,
                          finished: onFinished, failed: onError)
-        finishLock.unlock()
         outputA.startRecording(to: urls[0], recordingDelegate: self)
         outputB.startRecording(to: urls[1], recordingDelegate: self)
+        }
     }
     func stop() {
-        finishLock.lock()
-        let outputs = active?.outputs ?? []
-        finishLock.unlock()
-        outputs.forEach { $0.stopRecording() }
+        recordingQueue.async { [weak self] in
+            self?.active?.outputs.forEach { $0.stopRecording() }
+        }
     }
     /// 等待真实完成回调，成功文件仍交付保存；不超时复用未知状态输出。
     func abort(error: Error) {
-        finishLock.lock()
-        if active?.error == nil { active?.error = error }
-        let outputs = active?.outputs ?? []
-        finishLock.unlock()
-        outputs.forEach { $0.stopRecording() }
+        recordingQueue.async { [weak self] in
+            self?.active?.completion.abort(error: error)
+            self?.active?.outputs.forEach { $0.stopRecording() }
+        }
     }
     static func recordingSucceeded(error: Error?) -> Bool {
         guard let error else { return true }
@@ -79,38 +127,26 @@ final class ModeBRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
     func fileOutput(_ output: AVCaptureFileOutput,
                     didFinishRecordingTo outputFileURL: URL,
                     from connections: [AVCaptureConnection], error: Error?) {
-        finishLock.lock()
-        guard let context = active,
+        recordingQueue.async { [weak self] in
+        guard let self, let context = self.active,
               let index = context.outputs.firstIndex(where: { $0 === output }),
-              context.urls[index] == outputFileURL,
-              context.completed.insert(index).inserted else {
-            finishLock.unlock()
+              let event = context.completion.finish(index: index, url: outputFileURL,
+                                                    error: error) else {
             return
         }
-        var otherToStop: AVCaptureMovieFileOutput?
-        if Self.recordingSucceeded(error: error) {
-            context.successful.insert(index)
-        } else {
-            if context.error == nil { context.error = error }
-            otherToStop = context.outputs[1 - index]
-        }
-        let allDone = context.completed.count == 2
-        let successURLs = context.urls.enumerated().compactMap {
-            context.successful.contains($0.offset) ? $0.element : nil
-        }
-        let failedURLs = context.urls.filter { !successURLs.contains($0) }
-        let resultError = context.error
-        if allDone { active = nil }
-        finishLock.unlock()
-        // 锁外调用，避免 AVFoundation 同步重入。
+        let otherToStop = event.peerToStop.map { context.outputs[$0] }
+        // A synchronous framework callback only enqueues its work; it cannot
+        // reenter bookkeeping while a stop or both starts are still running.
         otherToStop?.stopRecording()
-        guard allDone else { return }
+        guard let result = event.result else { return }
+        self.active = nil
         DispatchQueue.main.async {
-            if let resultError {
-                context.failed?(resultError, successURLs, failedURLs)
+            if let resultError = result.error {
+                context.failed?(resultError, result.successURLs, result.failedURLs)
             } else {
-                context.finished?(successURLs)
+                context.finished?(result.successURLs)
             }
+        }
         }
     }
 }

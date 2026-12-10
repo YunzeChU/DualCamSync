@@ -40,15 +40,18 @@ enum PhotoLibrarySaver {
                 let group = DispatchGroup()
                 for url in urls {
                     group.enter()
+                    var createdAssetRequest = false
                     PHPhotoLibrary.shared().performChanges({
                         // 仅创建视频资产，不读取相册；可附带拍摄地点元数据
                         let request = PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
+                        createdAssetRequest = request != nil
                         if let request, let location {
                             request.location = location
                         }
                     }) { success, _ in
                         counterQueue.sync {
-                            if success { savedURLs.append(url) } else { failedURLs.append(url) }
+                            if success && createdAssetRequest { savedURLs.append(url) }
+                            else { failedURLs.append(url) }
                         }
                         group.leave()
                     }

@@ -1,8 +1,68 @@
 import CoreVideo
+import CoreMedia
 import XCTest
 @testable import DualCamSync
 
 final class ModeARecorderTests: XCTestCase {
+    private func pts(_ seconds: Double) -> CMTime {
+        CMTime(seconds: seconds, preferredTimescale: 60_000)
+    }
+
+    func testStopBoundaryRequiresBothWrittenVideoSourcesAndAudio() {
+        var boundary = ModeARecorder.TailBoundary(target: pts(10), audioRequired: true)
+        boundary.didWriteVideo(a: pts(9.9), b: pts(9.9))
+        boundary.didWriteAudio(pts(10.01))
+        XCTAssertFalse(boundary.isSatisfied)
+        boundary.didWriteVideo(a: pts(10.02), b: pts(9.99))
+        XCTAssertFalse(boundary.isSatisfied, "An unmatched or late second route is not complete")
+        boundary.didWriteVideo(a: pts(10.03), b: pts(10.02))
+        XCTAssertTrue(boundary.isSatisfied)
+    }
+
+    func testStopBoundaryCannotBeSatisfiedByVideoWhileAudioIsBehind() {
+        var boundary = ModeARecorder.TailBoundary(target: pts(10), audioRequired: true)
+        boundary.didWriteVideo(a: pts(10), b: pts(10))
+        boundary.didWriteAudio(pts(9.98))
+        XCTAssertFalse(boundary.isSatisfied)
+        boundary.didWriteAudio(pts(10))
+        XCTAssertTrue(boundary.isSatisfied)
+    }
+
+    func testVideoOnlyStopBoundaryDoesNotWaitForNonexistentAudio() {
+        var boundary = ModeARecorder.TailBoundary(target: pts(10), audioRequired: false)
+        boundary.didWriteVideo(a: pts(10), b: pts(10.01))
+        XCTAssertTrue(boundary.isSatisfied)
+    }
+
+    func testMissingClockStopsSourcesAndReportsFailureInsteadOfEmptySuccess() throws {
+        let recorder = ModeARecorder()
+        let sources = expectation(description: "sources disabled on main")
+        sources.assertForOverFulfill = true
+        let failed = expectation(description: "unverifiable stop fails")
+        failed.assertForOverFulfill = true
+        recorder.onFinished = { _ in XCTFail("Missing synchronization clock cannot prove a complete tail") }
+        recorder.onError = { _ in failed.fulfill() }
+        try startEmpty(recorder)
+        recorder.stop(atSourceTime: nil) {
+            XCTAssertTrue(Thread.isMainThread)
+            sources.fulfill()
+        }
+        wait(for: [sources, failed], timeout: 2)
+    }
+
+    func testMissingBoundaryFramesTimesOutAndDisablesSourcesOnce() throws {
+        let recorder = ModeARecorder()
+        let sources = expectation(description: "missing-route timeout disables sources")
+        sources.assertForOverFulfill = true
+        let failed = expectation(description: "missing frames cannot claim success")
+        failed.assertForOverFulfill = true
+        recorder.onFinished = { _ in XCTFail("No written boundary frames must not report success") }
+        recorder.onError = { _ in failed.fulfill() }
+        try startEmpty(recorder)
+        recorder.stop(atSourceTime: pts(10)) { sources.fulfill() }
+        wait(for: [sources, failed], timeout: 5)
+    }
+
     private func startEmpty(_ recorder: ModeARecorder) throws {
         try recorder.start(outputSize: (16, 16), layout: .split, audioFormat: nil,
                            pipPosition: .zero, pipCornerRadiusRatio: 0, hdr: false)
