@@ -6,114 +6,134 @@ import UIKit
 /// this surface keeps one operation until every touch has left the window.
 struct PiPInteractionSurface: UIViewRepresentable {
     var enabled: Bool
+    var canvas: CGSize
+    var framing: PiPFraming
     var onTap: () -> Void
-    var onPanChanged: (CGSize) -> Void
-    var onPanEnded: (CGSize) -> Void
-    var onScaleChanged: (CGFloat) -> Void
-    var onScaleEnded: () -> Void
-    var onCancelled: () -> Void
+    var onChange: (PiPFraming) -> Void
+    var onCommit: () -> Void
 
     func makeUIView(context: Context) -> TouchView {
         let view = TouchView()
-        view.callbacks = callbacks
         view.isMultipleTouchEnabled = true
         return view
     }
 
     func updateUIView(_ view: TouchView, context: Context) {
+        if !enabled || view.canvas != canvas {
+            view.cancelInteraction()
+        }
+        view.canvas = canvas
+        view.framing = framing
+        view.onTap = onTap
+        view.onChange = onChange
+        view.onCommit = onCommit
         view.isUserInteractionEnabled = enabled
-        view.callbacks = callbacks
-        if !enabled { view.cancelInteraction(notify: true) }
-    }
-
-    private var callbacks: TouchView.Callbacks {
-        .init(onTap: onTap, onPanChanged: onPanChanged, onPanEnded: onPanEnded,
-              onScaleChanged: onScaleChanged, onScaleEnded: onScaleEnded,
-              onCancelled: onCancelled)
     }
 
     final class TouchView: UIView {
-        struct Callbacks {
-            var onTap: () -> Void
-            var onPanChanged: (CGSize) -> Void
-            var onPanEnded: (CGSize) -> Void
-            var onScaleChanged: (CGFloat) -> Void
-            var onScaleEnded: () -> Void
-            var onCancelled: () -> Void
-        }
-
-        var callbacks = Callbacks(onTap: {}, onPanChanged: { _ in }, onPanEnded: { _ in },
-                                  onScaleChanged: { _ in }, onScaleEnded: {}, onCancelled: {})
+        var canvas = CGSize.zero
+        var framing = PiPFraming()
+        var onTap: () -> Void = {}
+        var onChange: (PiPFraming) -> Void = { _ in }
+        var onCommit: () -> Void = {}
+        private var anchor = PiPFraming()
         private var points: [ObjectIdentifier: CGPoint] = [:]
         private var firstPoint: CGPoint?
+        private var firstTime: TimeInterval = 0
         private var pinchDistance: CGFloat?
-        private var latestTranslation = CGSize.zero
+        private var frozenUntilLift = false
         private var ownership = PiPTouchOwnership()
 
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+            if points.isEmpty {
+                anchor = framing
+                firstTime = touches.first?.timestamp ?? 0
+            }
             for touch in touches { points[ObjectIdentifier(touch)] = touch.location(in: window) }
             if points.count == 1 { firstPoint = points.values.first }
+            if points.count > 2 { frozenUntilLift = true }
             updateOwnership()
         }
 
         override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-            for touch in touches { points[ObjectIdentifier(touch)] = touch.location(in: window) }
+            for touch in touches where points[ObjectIdentifier(touch)] != nil {
+                points[ObjectIdentifier(touch)] = touch.location(in: window)
+            }
             updateOwnership()
         }
 
         override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-            for touch in touches { points.removeValue(forKey: ObjectIdentifier(touch)) }
-            finishIfNeeded()
+            let tracked = touches.filter { points[ObjectIdentifier($0)] != nil }
+            guard let last = tracked.first else { return }
+            // A fast drag may deliver its only significant displacement at lift.
+            for touch in tracked { points[ObjectIdentifier(touch)] = touch.location(in: window) }
+            updateOwnership()
+            let travel = translationMagnitude
+            for touch in tracked { points.removeValue(forKey: ObjectIdentifier(touch)) }
+            guard let finished = ownership.finishIfAllTouchesEnded(points.count) else {
+                // Do not pair a replacement finger with the old pinch baseline.
+                frozenUntilLift = true
+                return
+            }
+            let isTap = !frozenUntilLift && finished == .pending &&
+                PiPTouchOwnership.isTap(duration: last.timestamp - firstTime, travel: travel)
+            reset()
+            if isTap { onTap() }
+            else if finished != .pending { onCommit() }
         }
 
         override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
             for touch in touches { points.removeValue(forKey: ObjectIdentifier(touch)) }
-            // Cancellation is not a completed gesture: it must never exchange
-            // slots or commit a partial drag. A remaining finger keeps its
-            // existing scale ownership until it leaves.
-            if points.isEmpty { cancelInteraction(notify: true) }
+            frozenUntilLift = true
+            if points.isEmpty { cancelInteraction() }
         }
 
-        func cancelInteraction(notify: Bool = false) {
-            let hadInteraction = !points.isEmpty || ownership.operation != .pending
-            let wasScale = ownership.operation == .scale
-            points.removeAll(); firstPoint = nil; pinchDistance = nil; latestTranslation = .zero
+        func cancelInteraction() {
+            // Keep the last visible frame when stopping mid-gesture. onCommit
+            // only persists preferences and never edits SwiftUI state.
+            if ownership.operation != .pending { onCommit() }
+            reset()
+        }
+
+        private func reset() {
+            points.removeAll(); firstPoint = nil; pinchDistance = nil
+            frozenUntilLift = false
             _ = ownership.finishIfAllTouchesEnded(0)
-            guard notify, hadInteraction else { return }
-            // updateUIView may be the caller. Defer all SwiftUI state writes.
-            DispatchQueue.main.async { [callbacks] in
-                if wasScale { callbacks.onScaleEnded() }
-                callbacks.onCancelled()
-            }
+        }
+
+        private var translationMagnitude: CGFloat {
+            guard let start = firstPoint, let point = points.values.first else { return 0 }
+            return hypot(point.x - start.x, point.y - start.y)
         }
 
         private func updateOwnership() {
-            let translation = firstPoint.flatMap { start in points.values.first.map { hypot($0.x - start.x, $0.y - start.y) } } ?? 0
-            let operation = ownership.update(touchCount: points.count, translationMagnitude: translation)
+            guard !points.isEmpty, !frozenUntilLift, canvas.width > 0, canvas.height > 0 else { return }
+            let travel = translationMagnitude
+            let operation = ownership.update(touchCount: points.count, translationMagnitude: travel)
+            var next = anchor
             switch operation {
-            case .pending: break
+            case .pending: return
             case .pan:
                 guard let start = firstPoint, let point = points.values.first else { return }
-                latestTranslation = CGSize(width: point.x - start.x, height: point.y - start.y)
-                callbacks.onPanChanged(latestTranslation)
+                next.composition.center.x += (point.x - start.x) / canvas.width
+                next.composition.center.y += (point.y - start.y) / canvas.height
             case .scale:
                 let pair = Array(points.values.prefix(2))
                 guard pair.count == 2 else { return }
                 let distance = hypot(pair[1].x - pair[0].x, pair[1].y - pair[0].y)
-                let baseline = pinchDistance ?? max(distance, 0.001)
-                pinchDistance = baseline
-                callbacks.onScaleChanged(distance / baseline)
+                guard let baseline = pinchDistance else {
+                    // Pinch around the currently visible center, even after a pan.
+                    anchor = framing
+                    pinchDistance = max(distance, 1)
+                    return
+                }
+                next.composition.widthFraction *= distance / baseline
             }
-        }
-
-        private func finishIfNeeded() {
-            guard let finished = ownership.finishIfAllTouchesEnded(points.count) else { return }
-            switch finished {
-            case .pending: callbacks.onTap()
-            case .pan: callbacks.onPanEnded(latestTranslation)
-            case .scale: callbacks.onScaleEnded()
-            }
-            firstPoint = nil; pinchDistance = nil; latestTranslation = .zero
+            guard next.isValid else { return }
+            let bounded = next.clamped(in: canvas)
+            guard bounded != framing else { return }
+            framing = bounded
+            onChange(bounded)
         }
     }
 }

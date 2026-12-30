@@ -13,6 +13,7 @@ import UIKit
 /// 注意：不要在子控制器里 override supportedInterfaceOrientations——
 /// SwiftUI 托管控制器不会查询子控制器方向，该做法不生效。
 struct OrientationLockView: UIViewControllerRepresentable {
+    let appDelegate: AppDelegate
 
     /// 需要锁定时锁住的方向；nil = 不锁定（允许全部方向）
     let lockedOrientation: UIInterfaceOrientation?
@@ -24,7 +25,6 @@ struct OrientationLockView: UIViewControllerRepresentable {
 
     func updateUIViewController(_ uiViewController: UIViewController,
                                 context: Context) {
-        (UIApplication.shared.delegate as? AppDelegate)?
-            .applyOrientationLock(lockedOrientation)
+        appDelegate.applyOrientationLock(lockedOrientation)
     }
 }

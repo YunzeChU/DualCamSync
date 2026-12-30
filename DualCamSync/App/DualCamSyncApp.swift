@@ -14,7 +14,7 @@ struct DualCamSyncApp: App {
 
     var body: some Scene {
         WindowGroup {
-            CameraView()
+            CameraView(appDelegate: appDelegate)
                 .preferredColorScheme(.dark)
                 .statusBarHidden(true)
         }

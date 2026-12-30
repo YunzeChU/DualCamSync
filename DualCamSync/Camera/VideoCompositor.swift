@@ -10,7 +10,7 @@ import Foundation
 ///
 /// 支持两种构图：
 ///  - 等分分屏：竖屏上下等分 / 横屏左右等分（A 为主路，B 为副路）
-///  - 画中画：A 全屏为底，B 悬浮于右下角
+///  - 画中画：按当前帧的构图选择主画面和小窗
 /// 所有镜头画面统一 aspect-fill 铺满目标区域（居中裁剪），与原生相机观感一致。
 final class VideoCompositor {
 
@@ -20,11 +20,11 @@ final class VideoCompositor {
     private var poolHeight: Int32 = 0
     private var poolFormat: OSType = 0
 
-    /// 画中画小窗圆角遮罩缓存（尺寸+圆角固定，录制期间复用同一张，不逐帧生成）
+    /// 只在尺寸或圆角变化时更新遮罩，平移和交换不需要重画。
     private var pipMaskCache: (key: String, mask: CIImage)?
 
     /// 合成一帧画面
-    /// - Parameter pipComposition: 录制开始时冻结的归一化小窗位置、宽度和圆角。
+    /// - Parameter framing: 当前帧对应的小窗位置、宽度、圆角和主副顺序。
     /// - 像素格式自适应：输入为 10-bit（P010）时全程在 10-bit 域合成，
     ///   输出同格式 P010 并挂 BT.2020/HLG 附件（杜比链路，不落 8-bit）；
     ///   否则维持现有 BGRA + BT.709（SDR 链路）。
@@ -32,7 +32,7 @@ final class VideoCompositor {
                    frameB: CVPixelBuffer,
                    layout: PreviewLayout,
                    landscape: Bool,
-                   pipComposition: PiPComposition,
+                   framing: PiPFraming,
                    outputWidth: Int32,
                    outputHeight: Int32) -> CVPixelBuffer? {
         // 杜比判定：输入是否为 10-bit YCbCr（P010 VideoRange / FullRange）
@@ -59,8 +59,9 @@ final class VideoCompositor {
         case .split:
             composed = makeSplit(a: imageA, b: imageB, landscape: landscape, target: target)
         case .pictureInPicture:
-            composed = makePiP(main: imageA, pip: imageB, target: target,
-                               composition: pipComposition)
+            let mainIsA = framing.primarySlot == .a
+            composed = makePiP(main: mainIsA ? imageA : imageB, pip: mainIsA ? imageB : imageA,
+                               target: target, composition: framing.composition)
         }
 
         guard let output = poolPixelBuffer(width: outputWidth, height: outputHeight,
@@ -141,24 +142,11 @@ final class VideoCompositor {
     private func makePiP(main: CIImage, pip: CIImage, target: CGRect,
                          composition: PiPComposition) -> CIImage {
         let mainImage = aspectFill(main, into: target)
-        let normalized = composition.clamped(in: target.size,
-                                             videoHeightOverWidth: target.height / target.width)
-        let subWidth = target.width * normalized.widthFraction
-        let subHeight = subWidth * (target.height / target.width)
-        // 中心点（CIImage 坐标：y 从底部算）
-        let centerX = target.width * normalized.center.x
-        let centerY = target.height * (1 - normalized.center.y)
-        // 保证小窗完整可见（不越出画面边缘）
-        let clampedX = min(max(centerX, subWidth / 2), target.width - subWidth / 2)
-        let clampedY = min(max(centerY, subHeight / 2), target.height - subHeight / 2)
-        let subRect = CGRect(x: clampedX - subWidth / 2,
-                             y: clampedY - subHeight / 2,
-                             width: subWidth,
-                             height: subHeight)
+        let subRect = composition.rect(in: target.size, originAtBottom: true)
         var pipImage = aspectFill(pip, into: subRect)
         // 圆角：与预览小窗视觉一致（半径按小窗宽度等比换算）
-        if normalized.cornerRadiusFraction > 0 {
-            let radius = subWidth * normalized.cornerRadiusFraction
+        if composition.cornerRadiusFraction > 0 {
+            let radius = subRect.width * composition.cornerRadiusFraction
             let mask = roundedRectMask(size: subRect.size, cornerRadius: radius)
             // 滤镜输入使用同一坐标系：把 mask（原点 0,0）平移到
             // pipImage.extent（= subRect）的原点，避免圆角错位
@@ -181,9 +169,19 @@ final class VideoCompositor {
         let width = max(Int(size.width.rounded(.up)), 1)
         let height = max(Int(size.height.rounded(.up)), 1)
         let radius = min(cornerRadius, CGFloat(min(width, height)) / 2)
-        let key = "\(width)x\(height)-\(Int(radius.rounded()))"
+        let key = "\(size.width)x\(size.height)-\(radius)"
         if let cache = pipMaskCache, cache.key == key {
             return cache.mask
+        }
+        // 实时缩放时避免反复分配 4K 小窗蒙版的整块 CPU 位图。
+        let extent = CGRect(origin: .zero, size: size)
+        if let mask = CIFilter(name: "CIRoundedRectangleGenerator", parameters: [
+            "inputExtent": CIVector(cgRect: extent),
+            "inputRadius": radius,
+            "inputColor": CIColor(red: 1, green: 1, blue: 1, alpha: 1)
+        ])?.outputImage?.cropped(to: extent) {
+            pipMaskCache = (key, mask)
+            return mask
         }
         var data = [UInt8](repeating: 0, count: width * height * 4)
         if let ctx = CGContext(data: &data, width: width, height: height,

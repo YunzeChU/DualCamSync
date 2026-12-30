@@ -55,11 +55,12 @@ final class ModeARecorder: NSObject,
     private var audioSamples: [CMSampleBuffer] = []
     private var pairs: [(a: Frame, b: Frame)] = []
     private var lastVideoPTS: CMTime?
-    private var lastAudioPTS: CMTime?
+    private var lastAudioEnd: CMTime?
     private var unmatchedCount = 0
     private var backpressureCount = 0
     private var startupSkipped = 0
     private var pendingFailure: Error?
+    private var reportedDegradation = false
     private let inputQuiescenceDelay: DispatchTimeInterval = .milliseconds(150)
     private var stopBoundary: TailBoundary?
     private var stopSourcesHandler: (() -> Void)?
@@ -85,8 +86,14 @@ final class ModeARecorder: NSObject,
                 videoReached = true
             }
         }
-        mutating func didWriteAudio(_ pts: CMTime) {
-            if pts.isValid, pts.seconds.isFinite, CMTimeCompare(pts, target) >= 0 {
+        static func audioEnd(pts: CMTime, duration: CMTime) -> CMTime {
+            guard duration.isValid, duration.seconds.isFinite, duration.seconds > 0 else { return pts }
+            let end = CMTimeAdd(pts, duration)
+            return end.isValid && end.seconds.isFinite ? end : pts
+        }
+
+        mutating func didWriteAudio(_ end: CMTime) {
+            if end.isValid, end.seconds.isFinite, CMTimeCompare(end, target) >= 0 {
                 audioReached = true
             }
         }
@@ -213,10 +220,11 @@ final class ModeARecorder: NSObject,
     private var recordingLayout: PreviewLayout = .split
     private var recordingLandscape = true
     private var recordingHDR = false
-    private var recordingPrimarySlot: CameraSlot = .a
     private var recordingExpectsAudio = false
-    /// 录制开始时冻结的统一画中画构图，供 VideoCompositor 按成片画布换算。
-    private var recordingPiPComposition: PiPComposition = .default
+    /// 仅在读写小型构图快照时持锁，绝不覆盖帧合成或文件写入。
+    private let pipLock = NSLock()
+    private var pipTimeline = PiPFrameTimeline()
+    private var acceptsPiPEdits = false
     private var sessionStartTime: CMTime?
     private var isWriting = false
     private var audioReady = false
@@ -226,6 +234,9 @@ final class ModeARecorder: NSObject,
 
     var onFinished: (([URL]) -> Void)?
     var onError: ((Error) -> Void)?
+    /// A failed writer can leave a file which is only suitable for manual recovery.
+    var onFailedOutput: ((Error, URL) -> Void)?
+    var onDegraded: ((String) -> Void)?
     var onStarted: (() -> Void)?
     /// A valid partial file is still saved when capture stops because of an error.
     var onPartialFinished: ((URL, Error) -> Void)?
@@ -276,7 +287,7 @@ final class ModeARecorder: NSObject,
     ///   - audioFormat: 麦克风音频格式；**仅用于判断"是否有麦克风"**
     ///     （nil = 无麦克风，启动时直接视为音频就绪）。音轨本身按
     ///     音频首帧的真实 ASBD 创建（见 handleAudioSampleBuffer）。
-    ///   - pipComposition: 录制开始时冻结的归一化小窗位置、宽度和圆角。
+    ///   - pipComposition: 本段的初始归一化小窗位置、宽度和圆角。
     ///   - hdr: 是否杜比视界录制（true 时采集为 10-bit P010、写入
     ///     HEVC Main10 + HLG/BT.2020 + 自动注入杜比元数据；false 为
     ///     现有 SDR 链路 BT.709）。
@@ -292,7 +303,7 @@ final class ModeARecorder: NSObject,
             // 静默返回 = 录制键点了毫无反应；必须抛错让上层弹窗说明
             throw CameraError.recordingFailed("上一段视频仍在收尾，请稍候")
         }
-        let dir = FileManager.default.temporaryDirectory
+        let dir = try RecordingRecoveryStore.prepareOutputDirectory()
         let url = dir.appendingPathComponent("DCS_\(UUID().uuidString)_composite.mp4")
 
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
@@ -375,12 +386,15 @@ final class ModeARecorder: NSObject,
         self.recordingLayout = layout
         self.recordingLandscape = outputSize.width > outputSize.height
         self.recordingHDR = hdr
-        self.recordingPrimarySlot = primarySlot
+        self.pipLock.withLock {
+            self.pipTimeline = PiPFrameTimeline(
+                initial: PiPFraming(composition: pipComposition, primarySlot: primarySlot))
+            self.acceptsPiPEdits = layout == .pictureInPicture
+        }
         self.recordingExpectsAudio = audioFormat != nil
         self.firstHDRFormatA = nil
         self.firstHDRFormatB = nil
         self.didLogHDRInputVerification = false
-        self.recordingPiPComposition = pipComposition
         self.sessionStartTime = nil
         self.isWriting = false
         self.audioWriterInput = nil
@@ -394,7 +408,7 @@ final class ModeARecorder: NSObject,
         self.ingressA = PendingIngress(); self.ingressB = PendingIngress()
         self.ingressLock.unlock()
         self.framesA = []; self.framesB = []; self.pairs = []; self.audioSamples = []
-        self.lastVideoPTS = nil; self.lastAudioPTS = nil
+        self.lastVideoPTS = nil; self.lastAudioEnd = nil
         self.unmatchedCount = 0; self.backpressureCount = 0
         self.startupSkipped = 0
         self.telemetryA = StreamTelemetry(); self.telemetryB = StreamTelemetry()
@@ -408,9 +422,16 @@ final class ModeARecorder: NSObject,
         self.finishWritingStarted = false
         self.retryScheduled = false
         self.pendingFailure = nil
+        self.reportedDegradation = false
         self.stopBoundary = nil
         self.stopSourcesHandler = nil
         self.stopSourcesRequested = false
+        let startedGeneration = self.generation
+        self.mediaQueue.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self, self.generation == startedGeneration, self.isRecording,
+                  !self.finishing, self.lastVideoPTS == nil else { return }
+            self.fail(CameraError.recordingFailed("未能写入首个双摄画面，请检查镜头与录制规格后重试"))
+        }
         }
     }
 
@@ -419,6 +440,14 @@ final class ModeARecorder: NSObject,
     /// empty-writer lifecycle tests). The app uses the timestamped overload below.
     func stop() {
         beginStop(atSourceTime: nil, stopSources: nil)
+    }
+
+    /// 构图直接进入有界时间线。高频触摸不向媒体队列逐个提交任务，
+    /// 也不等待编码器清空积压的音视频帧。
+    func updatePiP(_ framing: PiPFraming, at time: CMTime?) {
+        pipLock.withLock {
+            if acceptsPiPEdits { pipTimeline.enqueue(framing, at: time) }
+        }
     }
 
     /// The session's synchronizationClock and output sample PTS share a timebase.
@@ -430,6 +459,7 @@ final class ModeARecorder: NSObject,
 
     private func beginStop(atSourceTime: CMTime?, stopSources: (() -> Void)?) {
         let requestedAt = CACurrentMediaTime()
+        pipLock.withLock { acceptsPiPEdits = false }
         mediaQueue.async { [weak self] in
             guard let self, self.isRecording, !self.finishing else { return }
             self.finishing = true
@@ -448,7 +478,7 @@ final class ModeARecorder: NSObject,
                 if let a = self.lastVideoPTS, let b = self.telemetryB.lastWrittenPTS {
                     self.stopBoundary?.didWriteVideo(a: a, b: b)
                 }
-                if let audio = self.lastAudioPTS { self.stopBoundary?.didWriteAudio(audio) }
+                if let audio = self.lastAudioEnd { self.stopBoundary?.didWriteAudio(audio) }
                 self.mediaQueue.asyncAfter(deadline: .now() + 3) { [weak self] in
                     guard let self, self.generation == current, self.finishing,
                           !self.stopSourcesRequested else { return }
@@ -502,6 +532,9 @@ final class ModeARecorder: NSObject,
             self.awaitingInputQuiescence = false
             self.accepting = false
             self.inputSealedAt = CACurrentMediaTime()
+            // Waiting for a delayed capture route must not consume the entire
+            // encoder drain budget. Keep the extra time bounded after sealing.
+            self.stopDeadline = max(self.stopDeadline ?? 0, CACurrentMediaTime() + 1)
             self.pump()
         }
     }
@@ -517,6 +550,10 @@ final class ModeARecorder: NSObject,
         ingressLock.unlock()
         writer = nil; videoWriterInput = nil; audioWriterInput = nil
         pixelAdaptor = nil; outputURL = nil; sessionStartTime = nil
+        pipLock.withLock {
+            acceptsPiPEdits = false
+            pipTimeline = PiPFrameTimeline()
+        }
         isWriting = false
         framesA = []; framesB = []; pairs = []; audioSamples = []
         stopBoundary = nil; stopSourcesHandler = nil; stopSourcesRequested = false
@@ -658,6 +695,22 @@ final class ModeARecorder: NSObject,
         print("[ModeA][TailSummary] event=\(event) stopToSeal=\(stopToSeal) writerStatus=\(status) writerError=\(error) A{\(telemetryDescription(telemetryA))} B{\(telemetryDescription(telemetryB))} audio{\(telemetryDescription(telemetryAudio))} ingressCoalesced(A=\(ingressCoalescedA),B=\(ingressCoalescedB)) discardedA=\(discardedA) discardedB=\(discardedB) writerNotReady(video=\(videoWriterNotReadyCount),audio=\(audioWriterNotReadyCount)) unmatched=\(unmatchedCount) startupSkipped=\(startupSkipped)")
     }
 
+    private func noteDroppedMedia() {
+        guard lastVideoPTS != nil, !reportedDegradation else { return }
+        reportedDegradation = true
+        let notify = onDegraded
+        DispatchQueue.main.async { notify?("采集不稳定，仍在录制，部分画面或声音可能不完整") }
+    }
+
+    /// Bound memory while the other camera or encoder is catching up. Drop
+    /// the oldest item, never the newest one needed to cover the stop time.
+    @discardableResult
+    static func trimBacklog<T>(_ samples: inout [T], limit: Int) -> Int {
+        let excess = max(0, samples.count - max(0, limit))
+        if excess > 0 { samples.removeFirst(excess) }
+        return excess
+    }
+
     private func fail(_ error: Error) {
         guard isRecording || finishing else { return }
         if pendingFailure == nil { pendingFailure = error }
@@ -679,7 +732,9 @@ final class ModeARecorder: NSObject,
             return
         }
         let callback = onError
-        let file = outputURL?.lastPathComponent ?? "unknown"
+        let failedOutput = onFailedOutput
+        let url = outputURL
+        let file = url?.lastPathComponent ?? "unknown"
         // No samples have started the writer in the common startup-abort case.
         // cancelWriting is synchronous and can wait for framework initialization;
         // an .unknown writer has no writing session to cancel. Releasing it is
@@ -689,7 +744,11 @@ final class ModeARecorder: NSObject,
         accepting = false; isRecording = false; finishing = false
         generation = UUID()
         clear()
-        DispatchQueue.main.async { callback?(error) }
+        DispatchQueue.main.async {
+            if let url, let failedOutput, FileManager.default.fileExists(atPath: url.path) {
+                failedOutput(error, url)
+            } else { callback?(error) }
+        }
     }
 
     private func finishCurrent() {
@@ -698,9 +757,10 @@ final class ModeARecorder: NSObject,
         let current = generation
         let completed = onFinished
         let failed = onError
+        let failedOutput = onFailedOutput
         let partial = onPartialFinished
         let url = outputURL
-        guard let writer, isWriting else {
+        guard let writer, isWriting, lastVideoPTS != nil else {
             logTailSummary(event: "finish-empty", writerStatus: writer?.status,
                            writerError: writer?.error)
             // A quick stop before the first pair never called startWriting.
@@ -734,7 +794,12 @@ final class ModeARecorder: NSObject,
                 DispatchQueue.main.async {
                     if succeeded, let url, let captureError { partial?(url, captureError) }
                     else if succeeded, let url { completed?([url]) }
-                    else { failed?(CameraError.recordingFailed(error?.localizedDescription ?? "合成文件写入失败")) }
+                    else {
+                        let reason = CameraError.recordingFailed(error?.localizedDescription ?? "合成文件写入失败")
+                        if let url, let failedOutput, FileManager.default.fileExists(atPath: url.path) {
+                            failedOutput(reason, url)
+                        } else { failed?(reason) }
+                    }
                 }
             }
         }
@@ -776,13 +841,14 @@ final class ModeARecorder: NSObject,
                 let callback = onHDRPipelineVerified
                 DispatchQueue.main.async { callback?(tenBit) }
             }
-            guard accepting else { return }
+            guard accepting, stopBoundary?.videoReached != true else { return }
             let format = CVPixelBufferGetPixelFormatType(buffer)
             let hdrValidation = Self.validateHDRInputPixelFormat(format)
             if recordingHDR {
                 if isA, firstHDRFormatA == nil { firstHDRFormatA = format }
                 if !isA, firstHDRFormatB == nil { firstHDRFormatB = format }
                 guard hdrValidation == .p010 else {
+                    if lastVideoPTS != nil { noteDroppedMedia(); return }
                     let source = isA ? "A" : "B"
                     let detail = "HDR请求未生效：\(source)路首个视频样本为\(Self.pixelFormatDiagnostic(format))，期望P010 10-bit；已停止，未将该样本写入HDR文件"
                     print("[ModeA][HDR] \(detail)")
@@ -795,6 +861,7 @@ final class ModeARecorder: NSObject,
                     print("[ModeA][HDR] capture input verified A=\(Self.pixelFormatDiagnostic(formatA)) B=\(Self.pixelFormatDiagnostic(formatB)); P010 accepted for this recording")
                 }
             } else if hdrValidation == .p010 {
+                if lastVideoPTS != nil { noteDroppedMedia(); return }
                 let detail = "SDR写入设置收到P010视频样本（\(Self.pixelFormatDiagnostic(format))），已停止以避免颜色链路不一致"
                 print("[ModeA] \(detail)")
                 fail(CameraError.recordingFailed(detail))
@@ -812,13 +879,15 @@ final class ModeARecorder: NSObject,
             }
             let frame = (buffer: buffer, pts: samplePTS)
             if isA { framesA.append(frame) } else { framesB.append(frame) }
-            guard framesA.count <= 6, framesB.count <= 6 else {
-                fail(CameraError.recordingFailed("两路采集持续不同步，已停止以避免尾部画面丢失")); return
-            }
+            let lostA = Self.trimBacklog(&framesA, limit: 6)
+            let lostB = Self.trimBacklog(&framesB, limit: 6)
+            discardedA += lostA
+            discardedB += lostB
+            if lostA + lostB > 0 { noteDroppedMedia() }
         } else {
             let samplePTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
             recordReceived(.audio, pts: samplePTS)
-            guard accepting else { return }
+            guard accepting, stopBoundary?.audioReached != true else { return }
             if !audioReady, !isWriting,
                let description = CMSampleBufferGetFormatDescription(sampleBuffer),
                let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description),
@@ -877,6 +946,10 @@ final class ModeARecorder: NSObject,
 
     private func pump() {
         guard isRecording, !finishWritingStarted else { return }
+        if isWriting, writer?.status == .failed {
+            fail(writer?.error ?? CameraError.recordingFailed("合成文件写入失败"))
+            return
+        }
         while let a = framesA.first, let b = framesB.first {
             let decision = Self.pairingDecision(a: a.pts.seconds, b: b.pts.seconds)
             if decision == .pair {
@@ -892,9 +965,11 @@ final class ModeARecorder: NSObject,
                 }
             }
         }
-        guard pairs.count <= 6, audioSamples.count <= 100 else {
-            fail(CameraError.recordingFailed("合成写入持续过慢，已停止；请降低规格后重试")); return
-        }
+        let lostPairs = Self.trimBacklog(&pairs, limit: 6)
+        let lostAudio = Self.trimBacklog(&audioSamples, limit: 100)
+        discardedA += lostPairs
+        discardedB += lostPairs
+        if lostPairs + lostAudio > 0 { noteDroppedMedia() }
         if !isWriting, let first = pairs.first {
             if videoFirstArrival == nil { videoFirstArrival = CACurrentMediaTime() }
             if !audioReady && CACurrentMediaTime() - (videoFirstArrival ?? 0) >= audioStartTimeout {
@@ -913,26 +988,36 @@ final class ModeARecorder: NSObject,
                 }
                 writer.startSession(atSourceTime: start)
                 sessionStartTime = start; isWriting = true
-                let started = onStarted
-                DispatchQueue.main.async { started?() }
             } else { schedulePump(); return }
         }
         if isWriting {
             while let pair = pairs.first {
+                if stopBoundary?.videoReached == true {
+                    pairs.removeAll()
+                    break
+                }
                 guard let input = videoWriterInput, input.isReadyForMoreMediaData else {
                     backpressureCount += 1; videoWriterNotReadyCount += 1; schedulePump(); break
                 }
-                let swapVisualInputs = recordingLayout == .pictureInPicture
-                    && recordingPrimarySlot == .b
+                let framing = pipLock.withLock { pipTimeline.framing(at: pair.a.pts) }
                 guard let composed = compositor.composite(
-                    frameA: swapVisualInputs ? pair.b.buffer : pair.a.buffer,
-                    frameB: swapVisualInputs ? pair.a.buffer : pair.b.buffer,
+                    frameA: pair.a.buffer, frameB: pair.b.buffer,
                     layout: recordingLayout, landscape: recordingLandscape,
-                    pipComposition: recordingPiPComposition,
+                    framing: framing,
                     outputWidth: outputSize.width, outputHeight: outputSize.height),
                     let adaptor = pixelAdaptor,
                     adaptor.append(composed, withPresentationTime: pair.a.pts) else {
+                    if writer?.status == .writing {
+                        pairs.removeFirst()
+                        discardedA += 1; discardedB += 1
+                        noteDroppedMedia()
+                        continue
+                    }
                     fail(writer?.error ?? CameraError.recordingFailed("合成视频帧写入失败")); return
+                }
+                if lastVideoPTS == nil {
+                    let started = onStarted
+                    DispatchQueue.main.async { started?() }
                 }
                 lastVideoPTS = pair.a.pts
                 telemetryA.writtenCount += 1; telemetryA.lastWrittenPTS = pair.a.pts
@@ -940,17 +1025,31 @@ final class ModeARecorder: NSObject,
                 stopBoundary?.didWriteVideo(a: pair.a.pts, b: pair.b.pts)
                 pairs.removeFirst()
             }
-            while let sample = audioSamples.first {
+            while lastVideoPTS != nil, let sample = audioSamples.first {
+                // Stabilized video can arrive well behind audio. Once the
+                // accepted audio covers the tap, do not extend it for the whole
+                // wait for video; that would leave a frozen picture at the end.
+                if stopBoundary?.audioReached == true {
+                    audioSamples.removeAll()
+                    break
+                }
                 guard let input = audioWriterInput else { audioSamples.removeAll(); break }
                 guard input.isReadyForMoreMediaData else {
                     audioWriterNotReadyCount += 1; schedulePump(); break
                 }
                 guard input.append(sample) else {
+                    if writer?.status == .writing {
+                        audioSamples.removeFirst()
+                        noteDroppedMedia()
+                        continue
+                    }
                     fail(writer?.error ?? CameraError.recordingFailed("音频写入失败")); return
                 }
-                lastAudioPTS = CMSampleBufferGetPresentationTimeStamp(sample)
-                telemetryAudio.writtenCount += 1; telemetryAudio.lastWrittenPTS = lastAudioPTS
-                if let lastAudioPTS { stopBoundary?.didWriteAudio(lastAudioPTS) }
+                let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+                let end = TailBoundary.audioEnd(pts: pts, duration: CMSampleBufferGetDuration(sample))
+                lastAudioEnd = end
+                telemetryAudio.writtenCount += 1; telemetryAudio.lastWrittenPTS = pts
+                stopBoundary?.didWriteAudio(end)
                 audioSamples.removeFirst()
             }
         }

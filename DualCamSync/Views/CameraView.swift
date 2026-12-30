@@ -14,11 +14,6 @@ final class CameraUIState {
     var showingFunction = false
     var showingSettings = false
     var showingPendingRecordings = false
-    var pipDragOffset = CGSize.zero
-    var pipComposition: PiPComposition = .default
-    var pipScaleStartWidth: CGFloat?
-    /// 只改变展示/成片构图的主副顺序；绝不交换 AVCapture 的物理 A/B 输入。
-    var pipShowsA = false
 }
 
 /// 主界面：双摄预览 + 液态玻璃控制层
@@ -35,6 +30,7 @@ final class CameraUIState {
 ///  3. 预览布局用稳定结构，旋转/切布局不重建容器（修复黑屏）；
 ///  4. 移除预览画面上的镜头角标（用户认为多余、占空间）。
 struct CameraView: View {
+    let appDelegate: AppDelegate
     @State private var camera = CameraManager()
     @Environment(\.scenePhase) private var scenePhase
 
@@ -60,12 +56,23 @@ struct CameraView: View {
 
                 MicrophoneMeterView(meter: camera.microphoneMeter)
                     .frame(maxWidth: .infinity, maxHeight: .infinity,
-                           alignment: ui.pipComposition.center.x > 0.5 ? .topLeading : .topTrailing)
+                           alignment: camera.pipFraming.composition.center.x > 0.5 ? .topLeading : .topTrailing)
                     .padding(.top, max(Self.topSafeInset() + 42, 52))
-                    .padding(ui.pipComposition.center.x > 0.5 ? .leading : .trailing, 16)
+                    .padding(camera.pipFraming.composition.center.x > 0.5 ? .leading : .trailing, 16)
                     .zIndex(7)
 
-                RecordingStorageView()
+                VStack(alignment: .leading, spacing: 4) {
+                    if let warning = camera.pressureHint {
+                        Label(warning, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.yellow)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(.black.opacity(0.72), in: Capsule())
+                    }
+                    RecordingStorageView()
+                }
+                    .allowsHitTesting(false)
                     .frame(maxWidth: .infinity, maxHeight: .infinity,
                            alignment: .bottomLeading)
                     .padding(.leading, 16)
@@ -82,7 +89,11 @@ struct CameraView: View {
                     overlayDim()
                         .onTapGesture { dismissAllPanels() }
                         .zIndex(9)
-                    FunctionPanel { dismissAllPanels() }
+                    FunctionPanel(onDismiss: { dismissAllPanels() }, onResetPiP: {
+                        let canvas = previewCanvas(in: geo.size, isLandscape: isLandscape).size
+                        camera.setPiPFraming(PiPFraming(), in: canvas, persist: true)
+                        dismissAllPanels()
+                    })
                         .padding(isLandscape ? .trailing : .bottom,
                                  isLandscape ? 30 : 120)
                         .frame(maxWidth: .infinity, maxHeight: .infinity,
@@ -120,9 +131,10 @@ struct CameraView: View {
         }
         .ignoresSafeArea()
         .preferredColorScheme(.dark)
-        // 录制中锁界面方向（开始方向），停止后恢复全部方向
+        // 直到两路都完成封装才能解锁，防止尾帧突然改变方向。
         .background(OrientationLockView(
-            lockedOrientation: camera.isRecording ? camera.interfaceOrientation : nil))
+            appDelegate: appDelegate,
+            lockedOrientation: camera.orientationLocked ? camera.interfaceOrientation : nil))
         .onAppear {
             UIDevice.current.beginGeneratingDeviceOrientationNotifications()
             camera.start()
@@ -139,13 +151,14 @@ struct CameraView: View {
         }
         // 录制停止后强制重同步一次：录制中 OrientationLockView 锁方向，
         // 停止后屏幕方向可能已变，预览角度需要跟着刷新
-        .onChange(of: camera.isRecording) { _, isRecording in
-            if !isRecording { syncOrientation() }
+        .onChange(of: camera.orientationLocked) { _, locked in
+            if !locked { syncOrientation() }
         }
         .onChange(of: scenePhase) { _, newPhase in
-            // 退后台立即停止录制并保存（需求 7）
-            if newPhase != .active {
-                camera.stopRecording()
+            // 单凭应用失焦或进入后台无法判断相机是否已中断。
+            if newPhase == .active {
+                camera.systemMonitor.refreshTemperature()
+                syncOrientation()
             }
         }
         .alert("提示", isPresented: Binding(
@@ -202,7 +215,7 @@ struct CameraView: View {
     /// 手动 offset 在旋转完成后的几何重算中会把 B 推出显示区域
     /// （真机实测：分屏横屏旋转后 B 跑到屏幕外）。
     /// 画中画小窗使用归一化构图：轻点交换、单指拖动位置、双指缩放尺寸；
-    /// 构图会被限制在画布内，并在录制开始后冻结。
+    /// 构图限制在画布内，合成录制期间也能调整。
     @ViewBuilder
     private func previewArea(geo: GeometryProxy, isLandscape: Bool) -> some View {
         let canvas = previewCanvas(in: geo.size, isLandscape: isLandscape)
@@ -210,8 +223,8 @@ struct CameraView: View {
             Color.black
             ZStack {
             // 画中画只交换展示路由，不重配物理相机输入，避免切换时黑闪。
-            let primarySlot: CameraSlot = ui.pipShowsA ? .b : .a
-            let pipSlot: CameraSlot = ui.pipShowsA ? .a : .b
+            let primarySlot = camera.pipFraming.primarySlot
+            let pipSlot: CameraSlot = primarySlot == .a ? .b : .a
 
             // 主路：画中画占满全屏；分屏仍固定 A 在左/上半。
             // 分屏必须显式对齐（竖屏 top / 横屏 leading）：ZStack 默认居中，
@@ -232,68 +245,33 @@ struct CameraView: View {
                 // 的 DragGesture 若挂在预览层上永远收不到触摸（真机实测：手势
                 // 代码已加但拖不动）。因此：预览层 .allowsHitTesting(false)
                 // 纯显示，手势挂在外层 ZStack，.contentShape 显式声明命中区域。
-                let videoAspect = pipVideoHeightOverWidth(isLandscape: isLandscape)
-                let composition = ui.pipComposition.clamped(in: canvas.size,
-                                                            videoHeightOverWidth: videoAspect)
-                let pipSize = composition.size(in: canvas.size, videoHeightOverWidth: videoAspect)
-                let cornerRadius = pipSize.width * composition.cornerRadiusFraction
+                let framing = camera.pipFraming.clamped(in: canvas.size)
+                let rect = framing.composition.rect(in: canvas.size)
+                let cornerRadius = rect.width * framing.composition.cornerRadiusFraction
                 ZStack {
                     previewSlot(pipSlot)
                         .allowsHitTesting(false)
                     PiPInteractionSurface(
-                        enabled: canInteractWithPiP,
-                        onTap: { swapPiPSlots() },
-                        onPanChanged: { translation in
-                            var candidate = composition
-                            candidate.center = CGPoint(
-                                x: composition.center.x + translation.width / canvas.size.width,
-                                y: composition.center.y + translation.height / canvas.size.height)
-                            let clamped = candidate.clamped(in: canvas.size,
-                                                            videoHeightOverWidth: videoAspect)
-                            ui.pipDragOffset = CGSize(
-                                width: (clamped.center.x - composition.center.x) * canvas.size.width,
-                                height: (clamped.center.y - composition.center.y) * canvas.size.height)
-                        },
-                        onPanEnded: { translation in
-                            ui.pipDragOffset = .zero
-                            var candidate = composition
-                            candidate.center = CGPoint(
-                                x: composition.center.x + translation.width / canvas.size.width,
-                                y: composition.center.y + translation.height / canvas.size.height)
-                            ui.pipComposition = candidate.clamped(
-                                in: canvas.size, videoHeightOverWidth: videoAspect)
-                        },
-                        onScaleChanged: { scale in
-                            // A pinch owns the remainder of this touch cycle;
-                            // never leave the transient one-finger preview offset applied.
-                            ui.pipDragOffset = .zero
-                            let start = ui.pipScaleStartWidth ?? ui.pipComposition.widthFraction
-                            ui.pipScaleStartWidth = start
-                            ui.pipComposition.widthFraction = start * scale
-                            ui.pipComposition = ui.pipComposition.clamped(
-                            in: canvas.size, videoHeightOverWidth: videoAspect)
-                        },
-                        onScaleEnded: { ui.pipScaleStartWidth = nil },
-                        onCancelled: {
-                            ui.pipDragOffset = .zero
-                            ui.pipScaleStartWidth = nil
-                        })
+                        enabled: camera.canEditPiP,
+                        canvas: canvas.size,
+                        framing: framing,
+                        onTap: { swapPiPSlots(in: canvas.size) },
+                        onChange: { camera.setPiPFraming($0, in: canvas.size) },
+                        onCommit: { camera.pipFraming.save() })
                 }
-                .frame(width: pipSize.width, height: pipSize.height)
-                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .frame(width: rect.width, height: rect.height)
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .circular))
                 .shadow(color: .black.opacity(0.25), radius: 9, x: 0, y: 3)
-                .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                .position(x: composition.center.x * canvas.size.width + ui.pipDragOffset.width,
-                          y: composition.center.y * canvas.size.height + ui.pipDragOffset.height)
+                .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .circular))
+                .position(x: rect.midX, y: rect.midY)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("副画面：\(pipSlot.displayName) 路")
-                .accessibilityHint(canInteractWithPiP
-                    ? "轻点交换主副画面；拖动可移动小窗"
-                    : "录制或保存期间不可交换或移动小窗")
+                .accessibilityHint(camera.canEditPiP
+                    ? "轻点交换主副画面，拖动移动小窗，双指缩放"
+                    : "录制启动或收尾期间暂不可调整")
                 .accessibilityAddTraits(.isButton)
                 .accessibilityAction(named: "交换主副画面") {
-                    guard canInteractWithPiP else { return }
-                    swapPiPSlots()
+                    swapPiPSlots(in: canvas.size)
                 }
             } else {
                 // 分屏：B 占右/下半
@@ -314,20 +292,7 @@ struct CameraView: View {
         //  放平才恢复正常）。geo.size 变化必然伴随界面旋转，此处兜底。
         .onChange(of: geo.size) { _, _ in
             syncOrientation()
-            if camera.layout == .pictureInPicture {
-                // 旋转后先清零拖动残留，再按新屏幕尺寸重新 clamp，
-                // 保证小窗必然回到屏内（用户实测：首次竖→横旋转时小窗会
-                // 跑到屏幕外，正是残留/旧基准未重算的表现）
-                ui.pipDragOffset = .zero
-                ui.pipComposition = ui.pipComposition.clamped(
-                    in: canvas.size, videoHeightOverWidth: pipVideoHeightOverWidth(isLandscape: isLandscape))
-            }
         }
-    }
-
-    /// 输出视频与预览小窗都按开始方向的 16:9 / 9:16 画布比例推导高度。
-    private func pipVideoHeightOverWidth(isLandscape: Bool) -> CGFloat {
-        isLandscape ? 9.0 / 16.0 : 16.0 / 9.0
     }
 
     /// 视频画布始终按录制方向 aspect-fit 于全屏，余下区域保持黑底；控件仍
@@ -340,15 +305,11 @@ struct CameraView: View {
                       width: width, height: height)
     }
 
-    private func swapPiPSlots() {
-        guard canInteractWithPiP else { return }
-        withAnimation(.easeInOut(duration: 0.22)) { ui.pipShowsA.toggle() }
-    }
-
-    /// 与手势和无障碍操作共用同一个状态门槛，避免录制刚启动或收尾时
-    /// 预览构图被改写，造成成片与开始时预览不一致。
-    private var canInteractWithPiP: Bool {
-        !camera.isRecording && !camera.isStarting && !camera.isFinalizing
+    private func swapPiPSlots(in canvas: CGSize) {
+        guard camera.canEditPiP else { return }
+        var framing = camera.pipFraming
+        framing.primarySlot = framing.primarySlot == .a ? .b : .a
+        camera.setPiPFraming(framing, in: canvas, persist: true)
     }
 
     /// 单路预览：纯显示容器（不拦截触摸、无镜头角标）
@@ -357,7 +318,8 @@ struct CameraView: View {
     /// 放进视图层级、跟随布局尺寸；PreviewContainerView.didSet/
     /// layoutSubviews 负责挂载与跟随 frame。
     private func previewSlot(_ slot: CameraSlot) -> some View {
-        PreviewLayerView(layer: slot == .a ? camera.previewLayerA : camera.previewLayerB)
+        PreviewLayerView(layer: slot == .a ? camera.previewLayerA : camera.previewLayerB,
+                         onMount: syncOrientation)
     }
 
     // MARK: 预览几何（分屏：A 占一半、B 占另一半；画中画：A 全屏、B 右下角）
@@ -390,16 +352,12 @@ struct CameraView: View {
                     // 面板内部行已有 isRecording/isFinalizing 防护（录制中
                     // 改设置 setter 静默 return），保证首次启动面板必能打开。
                     Spacer()
-                    ShutterButton(isRecording: camera.isRecording) {
+                    ShutterButton(isRecording: camera.isRecording, isFinalizing: camera.isFinalizing) {
                         if camera.isRecording {
                             camera.stopRecording()
                         } else {
-                            // 从当前预览画布拍下完整归一化构图；Mode A 以同一份
-                            // 中心、宽度、圆角渲染，录制期间冻结。
-                            camera.pipComposition = ui.pipComposition.clamped(
-                                in: previewCanvas(in: geo.size, isLandscape: isLandscape).size,
-                                videoHeightOverWidth: pipVideoHeightOverWidth(isLandscape: isLandscape))
-                            camera.pipPrimarySlot = ui.pipShowsA ? .b : .a
+                            camera.setPiPFraming(camera.pipFraming,
+                                in: previewCanvas(in: geo.size, isLandscape: isLandscape).size)
                             camera.startRecording()
                         }
                     }
@@ -426,14 +384,12 @@ struct CameraView: View {
                     // .allowsHitTesting(true) 无法覆盖（真机实测全键失效）。
                     // 面板内部行已有 isRecording/isFinalizing 防护（录制中
                     // 改设置 setter 静默 return），保证首次启动面板必能打开。
-                    ShutterButton(isRecording: camera.isRecording) {
+                    ShutterButton(isRecording: camera.isRecording, isFinalizing: camera.isFinalizing) {
                         if camera.isRecording {
                             camera.stopRecording()
                         } else {
-                            camera.pipComposition = ui.pipComposition.clamped(
-                                in: previewCanvas(in: geo.size, isLandscape: isLandscape).size,
-                                videoHeightOverWidth: pipVideoHeightOverWidth(isLandscape: isLandscape))
-                            camera.pipPrimarySlot = ui.pipShowsA ? .b : .a
+                            camera.setPiPFraming(camera.pipFraming,
+                                in: previewCanvas(in: geo.size, isLandscape: isLandscape).size)
                             camera.startRecording()
                         }
                     }

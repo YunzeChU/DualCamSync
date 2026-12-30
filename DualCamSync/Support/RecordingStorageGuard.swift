@@ -55,9 +55,9 @@ enum RecordingStoragePolicy {
     static let mib: Int64 = 1_048_576
     struct Assessment {
         let canStart: Bool
-        let shouldStop: Bool
+        let isCritical: Bool
         let remainingSeconds: TimeInterval
-        let stopReserve: Int64
+        let safetyReserve: Int64
         let startRequirement: Int64
     }
 
@@ -80,9 +80,9 @@ enum RecordingStoragePolicy {
             && rate.isFinite && profile.outputs.allSatisfy { $0.width > 0 && $0.height > 0 && $0.fps > 0 }
         let usable = max(0, Double(max(0, available)) - Double(reserve))
         return .init(canStart: valid && available >= start && available > reserve,
-                     shouldStop: !valid || available <= reserve,
+                     isCritical: !valid || available <= reserve,
                      remainingSeconds: valid ? usable / profile.estimatedBytesPerSecond : 0,
-                     stopReserve: reserve, startRequirement: start)
+                     safetyReserve: reserve, startRequirement: start)
     }
 }
 
@@ -93,30 +93,33 @@ struct RecordingStorageSnapshot {
     var remainingSeconds: TimeInterval?
 }
 
-/// Pure session state makes late-token, repeated-stop, and transient-read behavior
+/// Pure session state makes late-token, repeated-warning, and transient-read behavior
 /// testable without filling a disk or starting a camera.
 struct RecordingStorageSession {
     let token: Int
     private(set) var failures = 0
-    private(set) var stopRequested = false
+    private(set) var warningShown = false
 
-    mutating func stopReason(for sampleToken: Int, available: Int64?,
+    mutating func warning(for sampleToken: Int, available: Int64?,
                              profile: RecordingStorageProfile, elapsed: TimeInterval) -> String? {
-        guard sampleToken == token, !stopRequested else { return nil }
+        guard sampleToken == token else { return nil }
         let reason: String?
         if let available, available >= 0 {
             failures = 0
-            reason = RecordingStoragePolicy.assess(available: available, profile: profile,
-                                                    elapsed: elapsed).shouldStop
-                ? "存储空间不足，已自动停止录制；正在保存可用视频，未能存入相册的原片会保留在“待保存视频”"
-                : nil
+            guard RecordingStoragePolicy.assess(available: available, profile: profile,
+                                                elapsed: elapsed).isCritical else {
+                warningShown = false
+                return nil
+            }
+            reason = "空间即将耗尽，仍在录制。建议尽快手动结束，避免写入失败"
         } else {
             failures += 1
             reason = failures >= 3
-                ? "连续无法检查剩余存储空间，已停止录制以保护文件；请检查空间后重试"
+                ? "暂时无法检查剩余空间，录制仍在继续"
                 : nil
         }
-        if reason != nil { stopRequested = true }
+        guard !warningShown else { return nil }
+        if reason != nil { warningShown = true }
         return reason
     }
 }
@@ -131,8 +134,9 @@ final class RecordingStorageGuard {
     private var timer: DispatchSourceTimer?
     private var generation = UUID()
     private var session: RecordingStorageSession?
+    private var importReservation: Int64 = 0
 
-    init(outputDirectory: URL = FileManager.default.temporaryDirectory,
+    init(outputDirectory: URL = RecordingRecoveryStore.outputDirectory,
          capacityReader: @escaping CapacityReader = RecordingStorageGuard.availableBytes) {
         self.outputDirectory = outputDirectory.resolvingSymlinksInPath()
         self.capacityReader = capacityReader
@@ -140,6 +144,9 @@ final class RecordingStorageGuard {
 
     static func availableBytes(at directory: URL) throws -> Int64 {
         // Query the actual recording volume, not Documents or reclaimable capacity.
+        if directory.standardizedFileURL == RecordingRecoveryStore.outputDirectory.resolvingSymlinksInPath().standardizedFileURL {
+            _ = try RecordingRecoveryStore.prepareOutputDirectory()
+        }
         let attributes = try FileManager.default.attributesOfFileSystem(forPath: directory.path)
         guard let number = attributes[.systemFreeSize] as? NSNumber, number.int64Value >= 0 else {
             throw CocoaError(.fileReadUnknown)
@@ -180,9 +187,10 @@ final class RecordingStorageGuard {
     }
 
     func start(token: Int, profile: RecordingStorageProfile,
-               onStopRequired: @escaping (Int, String) -> Void) {
+               onWarning: @escaping (Int, String) -> Void) {
         stop()
         session = RecordingStorageSession(token: token)
+        importReservation = profile.importReservation
         let current = generation
         let began = ProcessInfo.processInfo.systemUptime
         let directory = outputDirectory
@@ -194,14 +202,14 @@ final class RecordingStorageGuard {
             let elapsed = ProcessInfo.processInfo.systemUptime - began
             DispatchQueue.main.async {
                 guard let self, self.generation == current, self.session?.token == token else { return }
-                if let bytes, bytes >= 0 { self.updateSnapshot(bytes: bytes, profile: profile, elapsed: elapsed) }
+                var activeProfile = profile
+                activeProfile.importReservation = self.importReservation
+                if let bytes, bytes >= 0 { self.updateSnapshot(bytes: bytes, profile: activeProfile, elapsed: elapsed) }
                 else { self.snapshot = .init(hint: "空间检查暂不可用", isLow: true) }
-                if let reason = self.session?.stopReason(for: token, available: bytes,
-                                                        profile: profile, elapsed: elapsed) {
+                if let reason = self.session?.warning(for: token, available: bytes,
+                                                        profile: activeProfile, elapsed: elapsed) {
                     self.snapshot.isLow = true
-                    self.timer?.cancel()
-                    self.timer = nil
-                    onStopRequired(token, reason)
+                    onWarning(token, reason)
                 }
             }
         }
@@ -209,7 +217,14 @@ final class RecordingStorageGuard {
         source.resume()
     }
 
-    /// Lifecycle owners call this on stop, failure, and entering the background.
+    /// The capture settings stay frozen for this take, but Photos may finish
+    /// copying an earlier take. Release only the completed reservation, without
+    /// restarting the poller or resetting elapsed time and read failures.
+    func updateImportReservation(_ bytes: Int64) {
+        importReservation = max(0, bytes)
+    }
+
+    /// Only a real end of the take invalidates its monitoring session.
     /// Incrementing the generation rejects already-running capacity reads too.
     func stop() {
         generation = UUID()
@@ -220,18 +235,14 @@ final class RecordingStorageGuard {
 
     /// Photos may need another complete copy. Finalization headroom alone does
     /// not promise that import will fit; originals remain in recovery storage.
-    func canImport(_ urls: [URL]) -> Bool {
+    func canImport(_ url: URL) -> Bool {
         guard let free = try? capacityReader(outputDirectory), free >= 0 else {
             snapshot = .init(hint: "无法检查空间，原片仍保留", isLow: true)
             return false
         }
-        var bytes: Double = 0
-        for url in urls {
-            guard let values = try? FileManager.default.attributesOfItem(atPath: url.path),
-                  let size = values[.size] as? NSNumber else { return false }
-            bytes += max(0, size.doubleValue)
-        }
-        let fits = Self.canImport(fileBytes: RecordingStoragePolicy.boundedBytes(bytes), available: free)
+        guard let values = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = values[.size] as? NSNumber, size.int64Value > 0 else { return false }
+        let fits = Self.canImport(fileBytes: size.int64Value, available: free)
         if !fits { snapshot = .init(hint: "原片已保留，释放空间后重试保存", isLow: true, availableBytes: free) }
         return fits
     }
@@ -244,8 +255,10 @@ final class RecordingStorageGuard {
 
     private func updateSnapshot(bytes: Int64, profile: RecordingStorageProfile, elapsed: TimeInterval) {
         let assessment = RecordingStoragePolicy.assess(available: bytes, profile: profile, elapsed: elapsed)
-        snapshot = .init(hint: Self.durationHint(assessment.remainingSeconds),
-                         isLow: assessment.shouldStop || !assessment.canStart,
+        let hint = assessment.isCritical && session != nil
+            ? "空间告急 · 仍在录制，请尽快收尾" : Self.durationHint(assessment.remainingSeconds)
+        snapshot = .init(hint: hint,
+                         isLow: assessment.isCritical || !assessment.canStart,
                          availableBytes: bytes, remainingSeconds: assessment.remainingSeconds)
     }
 

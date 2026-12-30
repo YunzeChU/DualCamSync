@@ -9,6 +9,7 @@ import SwiftUI
 /// 当前规格不支持的档位自动置灰（需求 10）。
 struct FunctionPanel: View {
     let onDismiss: () -> Void
+    let onResetPiP: () -> Void
 
     @Environment(CameraManager.self) private var camera: CameraManager
     @State private var expanded: String?
@@ -20,10 +21,26 @@ struct FunctionPanel: View {
                 cameraSection("镜头 A", slot: .a)
                 cameraSection("镜头 B", slot: .b)
                 layoutSection
+                if camera.layout == .pictureInPicture {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Button(action: onResetPiP) {
+                            Label("恢复默认画中画", systemImage: "arrow.counterclockwise")
+                                .font(.system(size: 14, weight: .medium))
+                                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                        }
+                        .disabled(!camera.canEditPiP)
+                        Text("轻点小窗交换，单指拖动，双指缩放")
+                        Text(camera.mode == .composite ? "录制中调整会同步到成片" : "仅调整预览，两路原片各自保存")
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.85))
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 6)
+                }
                 modeSection
                 presetSection
                 if camera.isRecording {
-                    Text("录制中：设置已锁定")
+                    Text("录制中，镜头和录制规格已锁定")
                         .font(.system(size: 11))
                         .foregroundStyle(.yellow.opacity(0.8))
                         .frame(maxWidth: .infinity, alignment: .center)

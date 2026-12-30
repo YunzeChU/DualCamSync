@@ -34,6 +34,38 @@ final class ModeARecorderTests: XCTestCase {
         XCTAssertTrue(boundary.isSatisfied)
     }
 
+    func testAudioPacketCoveringStopTimeDoesNotWaitForPostStopAudio() {
+        var boundary = ModeARecorder.TailBoundary(target: pts(10), audioRequired: true)
+        let end = ModeARecorder.TailBoundary.audioEnd(pts: pts(9.99), duration: pts(0.02))
+        boundary.didWriteAudio(end)
+        XCTAssertTrue(boundary.audioReached)
+        XCTAssertFalse(boundary.isSatisfied)
+        boundary.didWriteVideo(a: pts(10), b: pts(10.02))
+        XCTAssertTrue(boundary.isSatisfied)
+        XCTAssertEqual(ModeARecorder.TailBoundary.audioEnd(pts: pts(9.9), duration: .invalid), pts(9.9))
+    }
+
+    func testBackpressureKeepsNewestFramesWithoutEndingTheTake() {
+        var queue = Array(0..<50)
+        XCTAssertEqual(ModeARecorder.trimBacklog(&queue, limit: 6), 44)
+        XCTAssertEqual(queue, [44, 45, 46, 47, 48, 49])
+        XCTAssertEqual(ModeARecorder.trimBacklog(&queue, limit: 6), 0)
+    }
+
+    func testMissingFirstVideoTimesOutOnceAndCanRestart() throws {
+        let recorder = ModeARecorder()
+        let failed = expectation(description: "no first frame")
+        failed.assertForOverFulfill = true
+        recorder.onError = { _ in failed.fulfill() }
+        try startEmpty(recorder)
+        wait(for: [failed], timeout: 5)
+        let restarted = expectation(description: "ready for next take")
+        recorder.onFinished = { _ in restarted.fulfill() }
+        try startEmpty(recorder)
+        recorder.stop()
+        wait(for: [restarted], timeout: 2)
+    }
+
     func testMissingClockStopsSourcesAndReportsFailureInsteadOfEmptySuccess() throws {
         let recorder = ModeARecorder()
         let sources = expectation(description: "sources disabled on main")

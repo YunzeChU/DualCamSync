@@ -15,7 +15,7 @@ final class ModeBRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
         let error: Error?
     }
     struct CompletionEvent {
-        let peerToStop: Int?
+        let failedRoute: Int?
         let result: CompletionResult?
     }
     /// Per-segment bookkeeping, independent of delegate arrival order. A stale URL
@@ -25,6 +25,7 @@ final class ModeBRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
         private var completed = Set<Int>()
         private var successful = Set<Int>()
         private var firstError: Error?
+        var openRoutes: [Int] { urls.indices.filter { !completed.contains($0) } }
 
         init(urls: [URL]) { self.urls = urls }
 
@@ -35,23 +36,18 @@ final class ModeBRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
         mutating func finish(index: Int, url: URL, error: Error?) -> CompletionEvent? {
             guard urls.indices.contains(index), urls[index] == url,
                   completed.insert(index).inserted else { return nil }
-            var peerToStop: Int?
             if ModeBRecorder.recordingSucceeded(error: error) {
                 successful.insert(index)
             } else {
                 if firstError == nil { firstError = error }
-                let peer = 1 - index
-                // Once both outputs finished, active may be replaced by a new
-                // segment. Never send stop to the already-finished peer then.
-                if !completed.contains(peer) { peerToStop = peer }
             }
             guard completed.count == urls.count else {
-                return .init(peerToStop: peerToStop, result: nil)
+                return .init(failedRoute: successful.contains(index) ? nil : index, result: nil)
             }
             let successURLs = urls.enumerated().compactMap {
                 successful.contains($0.offset) ? $0.element : nil
             }
-            return .init(peerToStop: nil,
+            return .init(failedRoute: nil,
                          result: .init(successURLs: successURLs,
                                        failedURLs: urls.filter { !successURLs.contains($0) },
                                        error: firstError))
@@ -62,6 +58,7 @@ final class ModeBRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
         let urls: [URL]
         let finished: (([URL]) -> Void)?
         let failed: ((Error, [URL], [URL]) -> Void)?
+        var routeEnded: ((Int, Bool) -> Void)?
         var completion: CompletionState
         init(outputs: [AVCaptureMovieFileOutput], urls: [URL],
              finished: (([URL]) -> Void)?, failed: ((Error, [URL], [URL]) -> Void)?) {
@@ -75,6 +72,7 @@ final class ModeBRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
     /// 开始时捕获，调用方必须在 start 前设置。
     var onFinished: (([URL]) -> Void)?
     var onError: ((Error, [URL], [URL]) -> Void)?
+    var onRouteEnded: ((Int, Bool) -> Void)?
     var isRecording: Bool {
         recordingQueue.sync { active != nil }
     }
@@ -100,24 +98,27 @@ final class ModeBRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
             throw CameraError.recordingFailed("上一段视频仍在收尾，请稍候")
         }
         let id = UUID().uuidString
-        let dir = FileManager.default.temporaryDirectory
+        let dir = try RecordingRecoveryStore.prepareOutputDirectory()
         let urls = ["A", "B"].map { dir.appendingPathComponent("DCS_\(id)_\($0).mp4") }
         active = Context(outputs: [outputA, outputB], urls: urls,
                          finished: onFinished, failed: onError)
+        active?.routeEnded = onRouteEnded
         outputA.startRecording(to: urls[0], recordingDelegate: self)
         outputB.startRecording(to: urls[1], recordingDelegate: self)
         }
     }
     func stop() {
         recordingQueue.async { [weak self] in
-            self?.active?.outputs.forEach { $0.stopRecording() }
+            guard let active = self?.active else { return }
+            active.completion.openRoutes.forEach { active.outputs[$0].stopRecording() }
         }
     }
     /// 等待真实完成回调，成功文件仍交付保存；不超时复用未知状态输出。
     func abort(error: Error) {
         recordingQueue.async { [weak self] in
-            self?.active?.completion.abort(error: error)
-            self?.active?.outputs.forEach { $0.stopRecording() }
+            guard let active = self?.active else { return }
+            active.completion.abort(error: error)
+            active.completion.openRoutes.forEach { active.outputs[$0].stopRecording() }
         }
     }
     static func recordingSucceeded(error: Error?) -> Bool {
@@ -134,11 +135,13 @@ final class ModeBRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
                                                     error: error) else {
             return
         }
-        let otherToStop = event.peerToStop.map { context.outputs[$0] }
-        // A synchronous framework callback only enqueues its work; it cannot
-        // reenter bookkeeping while a stop or both starts are still running.
-        otherToStop?.stopRecording()
-        guard let result = event.result else { return }
+        // A local failure has no authority to end the other camera's movie.
+        // Only an explicit stop or a session-wide interruption stops both.
+        guard let result = event.result else {
+            let report = context.routeEnded
+            DispatchQueue.main.async { report?(index, event.failedRoute != nil) }
+            return
+        }
         self.active = nil
         DispatchQueue.main.async {
             if let resultError = result.error {

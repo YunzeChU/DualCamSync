@@ -25,13 +25,13 @@ struct SettingsPanel: View {
                             set: { camera.setFocusLock($0, slot: slot) }
                         ))
                         .tint(.yellow)
-                        .disabled(camera.isRecording || camera.isFinalizing)
+                        .disabled(camera.orientationLocked || !camera.supportsFocusLock(slot))
                         Toggle("\(slot.displayName) 路 曝光锁定", isOn: Binding(
                             get: { camera.exposureLockState[slot.index] },
                             set: { camera.setExposureLock($0, slot: slot) }
                         ))
                         .tint(.yellow)
-                        .disabled(camera.isRecording || camera.isFinalizing)
+                        .disabled(camera.orientationLocked || !camera.supportsExposureLock(slot))
                     }
                 }
 

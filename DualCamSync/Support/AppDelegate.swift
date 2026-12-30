@@ -16,6 +16,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 
     /// 当前锁定的界面方向；nil = 不锁定（允许全部方向）
     private(set) var lockedOrientation: UIInterfaceOrientation?
+    private var previousIdleTimerSetting: Bool?
 
     func application(_ application: UIApplication,
                      supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
@@ -35,6 +36,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         // 更新 recordingElapsed）都触发 setNeedsUpdateOfSupportedInterfaceOrientations，
         // 造成方向系统高频回调、干扰渲染。
         guard lockedOrientation != orientation else { return }
+        if orientation != nil, previousIdleTimerSetting == nil {
+            previousIdleTimerSetting = UIApplication.shared.isIdleTimerDisabled
+            UIApplication.shared.isIdleTimerDisabled = true
+        } else if orientation == nil, let previousIdleTimerSetting {
+            UIApplication.shared.isIdleTimerDisabled = previousIdleTimerSetting
+            self.previousIdleTimerSetting = nil
+        }
         lockedOrientation = orientation
         UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }

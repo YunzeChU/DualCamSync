@@ -37,11 +37,11 @@ final class RecordingStorageTests: XCTestCase {
         let threshold = RecordingStoragePolicy.assess(available: 0, profile: profile)
         XCTAssertFalse(RecordingStoragePolicy.assess(available: threshold.startRequirement - 1, profile: profile).canStart)
         XCTAssertTrue(RecordingStoragePolicy.assess(available: threshold.startRequirement, profile: profile).canStart)
-        XCTAssertTrue(RecordingStoragePolicy.assess(available: threshold.stopReserve, profile: profile).shouldStop)
-        XCTAssertFalse(RecordingStoragePolicy.assess(available: threshold.stopReserve + 1, profile: profile).shouldStop)
+        XCTAssertTrue(RecordingStoragePolicy.assess(available: threshold.safetyReserve, profile: profile).isCritical)
+        XCTAssertFalse(RecordingStoragePolicy.assess(available: threshold.safetyReserve + 1, profile: profile).isCritical)
         let longTake = RecordingStoragePolicy.assess(available: 10_000_000_000, profile: profile,
                                                       elapsed: 200_000)
-        XCTAssertGreaterThan(longTake.stopReserve, threshold.stopReserve)
+        XCTAssertGreaterThan(longTake.safetyReserve, threshold.safetyReserve)
     }
 
     func testInFlightPhotoImportReservesAdditionalBytes() {
@@ -49,32 +49,71 @@ final class RecordingStorageTests: XCTestCase {
         let copying = RecordingStorageProfile(outputs: [output()], importReservation: 1_000_000_000)
         let a = RecordingStoragePolicy.assess(available: 5_000_000_000, profile: plain)
         let b = RecordingStoragePolicy.assess(available: 5_000_000_000, profile: copying)
-        XCTAssertEqual(b.stopReserve - a.stopReserve, 1_000_000_000)
+        XCTAssertEqual(b.safetyReserve - a.safetyReserve, 1_000_000_000)
         XCTAssertFalse(RecordingStorageGuard.canImport(fileBytes: 1_000_000_000,
-                                                       available: a.stopReserve))
+                                                       available: a.safetyReserve))
     }
 
-    func testThreeFailedReadsStopOnceWhileAValidReadResetsStreak() {
+    func testThreeFailedReadsWarnOnceWhileAValidReadResetsStreak() {
         let profile = RecordingStorageProfile(outputs: [output()])
         var state = RecordingStorageSession(token: 4)
-        XCTAssertNil(state.stopReason(for: 4, available: nil, profile: profile, elapsed: 1))
-        XCTAssertNil(state.stopReason(for: 4, available: nil, profile: profile, elapsed: 2))
-        XCTAssertNil(state.stopReason(for: 4, available: 10_000_000_000, profile: profile, elapsed: 3))
+        XCTAssertNil(state.warning(for: 4, available: nil, profile: profile, elapsed: 1))
+        XCTAssertNil(state.warning(for: 4, available: nil, profile: profile, elapsed: 2))
+        XCTAssertNil(state.warning(for: 4, available: 10_000_000_000, profile: profile, elapsed: 3))
         XCTAssertEqual(state.failures, 0)
         for tick in 4...5 {
-            XCTAssertNil(state.stopReason(for: 4, available: nil, profile: profile, elapsed: Double(tick)))
+            XCTAssertNil(state.warning(for: 4, available: nil, profile: profile, elapsed: Double(tick)))
         }
-        XCTAssertNotNil(state.stopReason(for: 4, available: nil, profile: profile, elapsed: 6))
-        XCTAssertNil(state.stopReason(for: 4, available: nil, profile: profile, elapsed: 7))
+        XCTAssertNotNil(state.warning(for: 4, available: nil, profile: profile, elapsed: 6))
+        XCTAssertNil(state.warning(for: 4, available: nil, profile: profile, elapsed: 7))
+        XCTAssertNil(state.warning(for: 4, available: 10_000_000_000, profile: profile, elapsed: 8))
+        XCTAssertFalse(state.warningShown)
+        XCTAssertNotNil(state.warning(for: 4, available: 1, profile: profile, elapsed: 9))
     }
 
-    func testLateTokenCannotStopNextTakeAndLowCapacityStopsOnlyOnce() {
+    func testImportChecksSeparateFilesAndSkipsEmptyFragments() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storage = RecordingStorageGuard(outputDirectory: root, capacityReader: { _ in
+            256 * RecordingStoragePolicy.mib + 3
+        })
+        let urls = try [0, 5, 2, 3].map { count -> URL in
+            let url = root.appendingPathComponent("\(count).mp4")
+            try Data(repeating: 1, count: count).write(to: url)
+            return url
+        }
+        XCTAssertEqual(urls.map { storage.canImport($0) }, [false, false, true, true])
+    }
+
+    func testPollerKeepsMonitoringAndReleasesOldImportBudget() {
+        let storage = RecordingStorageGuard(capacityReader: { _ in 600_000_000 })
+        let profile = RecordingStorageProfile(outputs: [output()], importReservation: 500_000_000)
+        let warning = expectation(description: "alert without stopping")
+        let recovered = expectation(description: "next sample without old import")
+        storage.start(token: 2, profile: profile) { token, message in
+            XCTAssertEqual(token, 2)
+            XCTAssertTrue(message.contains("仍在录制"))
+            warning.fulfill()
+            storage.updateImportReservation(0)
+            withObservationTracking {
+                _ = storage.snapshot.isLow
+            } onChange: {
+                DispatchQueue.main.async { recovered.fulfill() }
+            }
+        }
+        defer { storage.stop() }
+        wait(for: [warning, recovered], timeout: 5)
+        XCTAssertFalse(storage.snapshot.isLow)
+    }
+
+    func testLateTokenIgnoredAndLowCapacityWarnsOnlyOnce() {
         let profile = RecordingStorageProfile(outputs: [output()])
         var state = RecordingStorageSession(token: 10)
-        XCTAssertNil(state.stopReason(for: 9, available: 0, profile: profile, elapsed: 1))
-        XCTAssertFalse(state.stopRequested)
-        XCTAssertNotNil(state.stopReason(for: 10, available: 0, profile: profile, elapsed: 1))
-        XCTAssertNil(state.stopReason(for: 10, available: 0, profile: profile, elapsed: 2))
+        XCTAssertNil(state.warning(for: 9, available: 0, profile: profile, elapsed: 1))
+        XCTAssertFalse(state.warningShown)
+        XCTAssertNotNil(state.warning(for: 10, available: 0, profile: profile, elapsed: 1))
+        XCTAssertNil(state.warning(for: 10, available: 0, profile: profile, elapsed: 2))
     }
 
     func testCapacityFailureDeniesStartAndPublishesUnavailableInsteadOfZeroEstimate() {
@@ -130,7 +169,7 @@ final class RecordingStorageTests: XCTestCase {
         let profile = RecordingStorageProfile(outputs: [output()], importReservation: Int64.max)
         let result = RecordingStoragePolicy.assess(available: 1_000_000_000, profile: profile)
         XCTAssertFalse(result.canStart)
-        XCTAssertTrue(result.shouldStop)
+        XCTAssertTrue(result.isCritical)
         XCTAssertEqual(RecordingStoragePolicy.boundedBytes(.infinity), Int64.max)
         XCTAssertTrue(RecordingStorageGuard.durationHint(59).contains("不足 1 分钟"))
     }

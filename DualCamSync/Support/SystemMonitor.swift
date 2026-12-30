@@ -1,11 +1,10 @@
 import Foundation
+import Observation
 
 /// 系统状态监控：设备温度（thermalState）与内存压力
 /// -------------------------------------------------------------
-/// 需求 10 的"设备高温 / 内存过高"异常容错：
-///   - 温度 serious  -> 提示；critical -> 自动停止录制
-///   - 内存 warning  -> 自动降级到 1080P30；critical -> 自动停止录制
-/// 降级/停止动作由 CameraManager 根据回调执行。
+/// 压力变化只更新提示。当前录制绝不因这些预警停录或改动采集配置。
+@Observable
 final class SystemMonitor {
 
     enum Level: Equatable {
@@ -17,27 +16,26 @@ final class SystemMonitor {
     private(set) var thermalLevel: Level = .normal
     private(set) var memoryLevel: Level = .normal
 
-    /// 温度变化回调（主线程）
-    var onThermalChange: ((Level) -> Void)?
-    /// 内存压力回调（主线程）
-    var onMemoryChange: ((Level) -> Void)?
-
-    private var memorySource: DispatchSourceMemoryPressure?
+    var startBlocked: Bool { thermalLevel == .critical }
+    @ObservationIgnored private var thermalObserver: NSObjectProtocol?
+    @ObservationIgnored private var memorySource: DispatchSourceMemoryPressure?
 
     /// 开始监听（应用启动后调用一次）
     func start() {
         // 温度监听：系统通知 + 初始值
-        NotificationCenter.default.addObserver(self,
-                                               selector: #selector(thermalStateChanged),
-                                               name: ProcessInfo.thermalStateDidChangeNotification,
-                                               object: nil)
-        thermalStateChanged()
+        guard thermalObserver == nil else { return }
+        thermalObserver = NotificationCenter.default.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in self?.refreshTemperature() }
+        refreshTemperature()
 
-        // 内存压力监听：warning / critical 两个档位
-        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical],
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical],
                                                              queue: .main)
         source.setEventHandler { [weak self] in
-            self?.memoryPressureChanged()
+            guard let self, let source = self.memorySource else { return }
+            let data = source.data
+            self.updateMemory(critical: data.contains(.critical), warning: data.contains(.warning))
         }
         source.resume()
         memorySource = source
@@ -46,15 +44,19 @@ final class SystemMonitor {
     func stop() {
         memorySource?.cancel()
         memorySource = nil
-        NotificationCenter.default.removeObserver(self,
-                                                  name: ProcessInfo.thermalStateDidChangeNotification,
-                                                  object: nil)
+        if let thermalObserver { NotificationCenter.default.removeObserver(thermalObserver) }
+        thermalObserver = nil
     }
+
+    deinit { stop() }
 
     // MARK: - 温度
 
-    @objc private func thermalStateChanged() {
-        let state = ProcessInfo.processInfo.thermalState
+    func refreshTemperature() {
+        updateTemperature(ProcessInfo.processInfo.thermalState)
+    }
+
+    func updateTemperature(_ state: ProcessInfo.ThermalState) {
         let level: Level
         switch state {
         case .nominal, .fair:
@@ -68,24 +70,20 @@ final class SystemMonitor {
         }
         guard level != thermalLevel else { return }
         thermalLevel = level
-        onThermalChange?(level)
     }
 
     // MARK: - 内存
 
-    private func memoryPressureChanged() {
-        guard let source = memorySource else { return }
-        let data = source.data
+    func updateMemory(critical: Bool, warning: Bool) {
         let level: Level
-        if data.contains(.critical) {
+        if critical {
             level = .critical
-        } else if data.contains(.warning) {
+        } else if warning {
             level = .warning
         } else {
             level = .normal
         }
         guard level != memoryLevel else { return }
         memoryLevel = level
-        onMemoryChange?(level)
     }
 }

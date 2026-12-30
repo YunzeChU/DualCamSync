@@ -84,7 +84,7 @@ enum RecordingMode: String, CaseIterable, Identifiable {
 }
 
 /// 摄像头插槽（A 路 / B 路）
-enum CameraSlot: String, CaseIterable, Identifiable {
+enum CameraSlot: String, CaseIterable, Identifiable, Codable {
     case a = "A"
     case b = "B"
 
@@ -104,7 +104,7 @@ enum CameraSlot: String, CaseIterable, Identifiable {
 /// 画中画构图的单一归一化来源。中心点相对预览/成片画布（y 从顶部算），
 /// 宽度相对画布宽；高度按各自画布的视频比例推导，因此横竖屏、预览与成片
 /// 都使用同一份位置、尺寸和圆角语义，而不依赖屏幕 pt 偏移。
-struct PiPComposition: Equatable {
+struct PiPComposition: Equatable, Codable {
     static let minimumWidthFraction: CGFloat = 0.18
     static let maximumWidthFraction: CGFloat = 0.42
     static let edgeInset: CGFloat = 8
@@ -123,18 +123,105 @@ struct PiPComposition: Equatable {
     }
 
     func clamped(in canvas: CGSize, videoHeightOverWidth: CGFloat) -> PiPComposition {
-        guard canvas.width > 0, canvas.height > 0 else { return self }
+        guard canvas.width.isFinite, canvas.height.isFinite, canvas.width > 0, canvas.height > 0,
+              videoHeightOverWidth.isFinite, videoHeightOverWidth > 0 else { return .default }
+        guard widthFraction.isFinite, center.x.isFinite, center.y.isFinite,
+              cornerRadiusFraction.isFinite else {
+            return Self.default.clamped(in: canvas, videoHeightOverWidth: videoHeightOverWidth)
+        }
         let width = min(max(widthFraction, Self.minimumWidthFraction), Self.maximumWidthFraction)
         let window = CGSize(width: canvas.width * width,
                             height: canvas.width * width * videoHeightOverWidth)
-        let minX = (window.width / 2 + Self.edgeInset) / canvas.width
+        let minX = min(0.5, (window.width / 2 + Self.edgeInset) / canvas.width)
         let maxX = 1 - minX
-        let minY = (window.height / 2 + Self.edgeInset) / canvas.height
+        let minY = min(0.5, (window.height / 2 + Self.edgeInset) / canvas.height)
         let maxY = 1 - minY
         return PiPComposition(center: CGPoint(x: min(max(center.x, minX), maxX),
                                              y: min(max(center.y, minY), maxY)),
                               widthFraction: width,
-                              cornerRadiusFraction: cornerRadiusFraction)
+                              cornerRadiusFraction: min(0.5, max(0, cornerRadiusFraction)))
+    }
+
+    /// 预览和输出使用同一个矩形，只有 Core Image 的原点在左下角。
+    func rect(in canvas: CGSize, originAtBottom: Bool = false) -> CGRect {
+        guard canvas.width > 0, canvas.height > 0 else { return .zero }
+        let aspect = canvas.height / canvas.width
+        let value = clamped(in: canvas, videoHeightOverWidth: aspect)
+        let size = value.size(in: canvas, videoHeightOverWidth: aspect)
+        let y = originAtBottom ? 1 - value.center.y : value.center.y
+        return CGRect(x: value.center.x * canvas.width - size.width / 2,
+                      y: y * canvas.height - size.height / 2,
+                      width: size.width, height: size.height)
+    }
+}
+
+/// 一次构图变更同时携带位置、大小和主画面。双文件模式下仅影响预览。
+struct PiPFraming: Equatable, Codable {
+    var composition: PiPComposition = .default
+    var primarySlot: CameraSlot = .a
+    private static let storageKey = "pip.framing.v1"
+
+    var isValid: Bool {
+        composition.center.x.isFinite && composition.center.y.isFinite &&
+            composition.widthFraction.isFinite && composition.widthFraction > 0 &&
+            composition.cornerRadiusFraction.isFinite && composition.cornerRadiusFraction >= 0
+    }
+
+    func clamped(in canvas: CGSize) -> PiPFraming {
+        guard canvas.width > 0, canvas.height > 0 else { return self }
+        return PiPFraming(composition: composition.clamped(
+            in: canvas, videoHeightOverWidth: canvas.height / canvas.width), primarySlot: primarySlot)
+    }
+
+    static func restored(from defaults: UserDefaults = .standard) -> PiPFraming {
+        guard let data = defaults.data(forKey: storageKey),
+              let value = try? JSONDecoder().decode(Self.self, from: data), value.isValid else { return Self() }
+        return value
+    }
+
+    func save(to defaults: UserDefaults = .standard) {
+        if isValid, let data = try? JSONEncoder().encode(self) {
+            defaults.set(data, forKey: Self.storageKey)
+        }
+    }
+}
+
+/// 录制器在锁内读写这份值。写入拥堵时，排队中的旧帧仍用当时的构图。
+struct PiPFrameTimeline {
+    private var current: PiPFraming
+    private var pending: [(time: CMTime, framing: PiPFraming)] = []
+
+    init(initial: PiPFraming = PiPFraming()) {
+        current = initial.isValid ? initial : PiPFraming()
+    }
+
+    mutating func enqueue(_ framing: PiPFraming, at time: CMTime?) {
+        guard framing.isValid else { return }
+        guard let time, time.isValid, time.seconds.isFinite else {
+            pending.removeAll(keepingCapacity: true)
+            current = framing
+            return
+        }
+        while let last = pending.last, CMTimeCompare(last.time, time) >= 0 {
+            pending.removeLast()
+        }
+        if (pending.last?.framing ?? current) == framing { return }
+        // 即使摄像头临时停送帧，也不随拖动无限积累事件。
+        if pending.count == 256 { pending.removeFirst() }
+        pending.append((time, framing))
+    }
+
+    mutating func framing(at time: CMTime) -> PiPFraming {
+        // 一次消费该帧之前的所有手势采样，只合成一次。
+        var count = 0
+        while count < pending.count, CMTimeCompare(pending[count].time, time) <= 0 {
+            count += 1
+        }
+        if count > 0 {
+            current = pending[count - 1].framing
+            pending.removeFirst(count)
+        }
+        return current
     }
 }
 
@@ -143,10 +230,15 @@ struct PiPComposition: Equatable {
 struct PiPTouchOwnership: Equatable {
     enum Operation: Equatable { case pending, pan, scale }
     private(set) var operation: Operation = .pending
+    static let dragThreshold: CGFloat = 8
+
+    static func isTap(duration: TimeInterval, travel: CGFloat) -> Bool {
+        duration >= 0 && duration <= 0.35 && travel < dragThreshold
+    }
 
     mutating func update(touchCount: Int, translationMagnitude: CGFloat) -> Operation {
         if touchCount >= 2 { operation = .scale }
-        else if operation == .pending && translationMagnitude >= 12 { operation = .pan }
+        else if operation == .pending && translationMagnitude >= Self.dragThreshold { operation = .pan }
         return operation
     }
 

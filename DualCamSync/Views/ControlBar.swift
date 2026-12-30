@@ -43,6 +43,7 @@ struct GlassIconButton: View {
 /// 录制快门按钮（仿原生相机：白圈 + 白色圆钮，录制中变为红色圆角方块）
 struct ShutterButton: View {
     let isRecording: Bool
+    let isFinalizing: Bool
     let action: () -> Void
 
     var body: some View {
@@ -51,15 +52,24 @@ struct ShutterButton: View {
                 Circle()
                     .stroke(.white, lineWidth: 4)
                     .frame(width: 68, height: 68)
-                RoundedRectangle(cornerRadius: isRecording ? 6 : 24, style: .continuous)
-                    .fill(isRecording ? Color.red : Color.white)
-                    .frame(width: isRecording ? 26 : 54,
-                           height: isRecording ? 26 : 54)
-                    .animation(.spring(duration: 0.3), value: isRecording)
+                if isFinalizing {
+                    VStack(spacing: 2) {
+                        ProgressView().tint(.white).controlSize(.small)
+                        Text("收尾中").font(.caption2.weight(.medium)).foregroundStyle(.white)
+                    }
+                } else {
+                    RoundedRectangle(cornerRadius: isRecording ? 6 : 24, style: .continuous)
+                        .fill(isRecording ? Color.red : Color.white)
+                        .frame(width: isRecording ? 26 : 54,
+                               height: isRecording ? 26 : 54)
+                        .animation(.spring(duration: 0.3), value: isRecording)
+                }
             }
             .padding(8)                // 扩大命中区域，手指更容易点到
             .contentShape(Circle())
         }
         .buttonStyle(GlassPressStyle())
+        .disabled(isFinalizing)
+        .accessibilityLabel(isFinalizing ? "视频收尾中" : (isRecording ? "停止录制" : "开始录制"))
     }
 }

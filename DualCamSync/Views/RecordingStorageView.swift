@@ -7,11 +7,12 @@ struct RecordingStorageView: View {
     var body: some View {
         Text(camera.recordingStorage.snapshot.hint)
             .font(.system(size: 10, weight: .medium, design: .monospaced))
-            .foregroundStyle(camera.recordingStorage.snapshot.isLow ? Color.orange : Color.white.opacity(0.85))
+            .foregroundStyle(Color.white.opacity(camera.recordingStorage.snapshot.isLow ? 1 : 0.85))
             .lineLimit(1)
+            .minimumScaleFactor(0.75)
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
-            .background(.black.opacity(0.45), in: Capsule())
+            .background(camera.recordingStorage.snapshot.isLow ? Color.red.opacity(0.85) : Color.black.opacity(0.45), in: Capsule())
             .allowsHitTesting(false)
             .accessibilityLabel("剩余录制时间估算，\(camera.recordingStorage.snapshot.hint)")
             .task { camera.refreshRecordingStorageEstimate() }

@@ -11,7 +11,8 @@ final class ModeBRecordingResultTests: XCTestCase {
             var state = ModeBRecorder.CompletionState(urls: urls)
             let initial = try XCTUnwrap(state.finish(index: first, url: urls[first], error: nil))
             XCTAssertNil(initial.result)
-            XCTAssertNil(initial.peerToStop)
+            XCTAssertNil(initial.failedRoute)
+            XCTAssertEqual(state.openRoutes, [1 - first])
             let second = 1 - first
             let result = try XCTUnwrap(state.finish(index: second, url: urls[second], error: nil)?.result)
             XCTAssertEqual(result.successURLs, urls)
@@ -32,14 +33,16 @@ final class ModeBRecordingResultTests: XCTestCase {
         XCTAssertNil(result.error)
     }
 
-    func testFirstFailureStopsPendingPeerAndPreservesItsSuccessfulFile() throws {
+    func testFirstFailureLeavesPeerOpenAndPreservesItsSuccessfulFile() throws {
         var state = ModeBRecorder.CompletionState(urls: urls)
         let error = NSError(domain: "test", code: 7)
         let first = try XCTUnwrap(state.finish(index: 0, url: urls[0], error: error))
-        XCTAssertEqual(first.peerToStop, 1)
+        XCTAssertEqual(first.failedRoute, 0)
+        XCTAssertEqual(state.openRoutes, [1])
         XCTAssertNil(first.result)
         let second = try XCTUnwrap(state.finish(index: 1, url: urls[1], error: nil))
-        XCTAssertNil(second.peerToStop)
+        XCTAssertNil(second.failedRoute)
+        XCTAssertTrue(state.openRoutes.isEmpty)
         let result = try XCTUnwrap(second.result)
         XCTAssertEqual(result.successURLs, [urls[1]])
         XCTAssertEqual(result.failedURLs, [urls[0]])
@@ -51,7 +54,8 @@ final class ModeBRecordingResultTests: XCTestCase {
         _ = state.finish(index: 0, url: urls[0], error: nil)
         let terminal = try XCTUnwrap(state.finish(index: 1, url: urls[1],
                                                 error: NSError(domain: "test", code: 8)))
-        XCTAssertNil(terminal.peerToStop, "A late stop could hit an output reused by a new segment")
+        XCTAssertNil(terminal.failedRoute)
+        XCTAssertTrue(state.openRoutes.isEmpty)
         XCTAssertEqual(terminal.result?.successURLs, [urls[0]])
         XCTAssertEqual(terminal.result?.failedURLs, [urls[1]])
     }
@@ -72,7 +76,8 @@ final class ModeBRecordingResultTests: XCTestCase {
         let warning = NSError(domain: AVFoundationErrorDomain, code: -11807,
                               userInfo: [AVErrorRecordingSuccessfullyFinishedKey: true])
         let first = try XCTUnwrap(state.finish(index: 0, url: urls[0], error: warning))
-        XCTAssertNil(first.peerToStop)
+        XCTAssertNil(first.failedRoute)
+        XCTAssertEqual(state.openRoutes, [1])
         let result = try XCTUnwrap(state.finish(index: 1, url: urls[1], error: nil)?.result)
         XCTAssertEqual(result.successURLs, urls)
         XCTAssertNil(result.error)

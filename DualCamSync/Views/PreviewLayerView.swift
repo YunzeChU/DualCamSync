@@ -18,15 +18,18 @@ struct PreviewLayerView: UIViewRepresentable {
 
     /// 由 CameraManager 持有的预览层（生命周期归属 CameraManager）
     let layer: AVCaptureVideoPreviewLayer
+    let onMount: () -> Void
 
     func makeUIView(context: Context) -> PreviewContainerView {
         let view = PreviewContainerView()
+        view.onMount = onMount
         layer.videoGravity = .resizeAspectFill
         view.previewLayer = layer
         return view
     }
 
     func updateUIView(_ uiView: PreviewContainerView, context: Context) {
+        uiView.onMount = onMount
         uiView.previewLayer = layer
     }
 
@@ -39,18 +42,33 @@ struct PreviewLayerView: UIViewRepresentable {
 
 /// 持有预览层的容器视图：在 layoutSubviews 中同步 layer 尺寸
 final class PreviewContainerView: UIView {
+    var onMount: (() -> Void)?
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        notifyIfMounted()
+    }
+
+    private func notifyIfMounted() {
+        guard window != nil else { return }
+        // 挂载前后的角度可能都是 0°，此时 KVO 不发变化通知。
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.window != nil, self.previewLayer?.superlayer === self.layer else { return }
+            self.onMount?()
+        }
+    }
+
     var previewLayer: AVCaptureVideoPreviewLayer? {
         didSet {
             guard let previewLayer else { return }
             previewLayer.videoGravity = .resizeAspectFill
-            // 换层（CameraManager 每次会话重配都重建预览层，previewGeneration
-            // 触发 SwiftUI 更新后走到这里）时先摘掉旧层——同一容器只挂当前预览层，
-            // 避免旧层残留导致画面错乱/黑屏。
+            // 主副交换时只摘掉仍在本容器的旧层。
             if let old = oldValue, old !== previewLayer, old.superlayer === layer {
                 old.removeFromSuperlayer()
             }
             if previewLayer.superlayer !== layer {
                 layer.addSublayer(previewLayer)
+                notifyIfMounted()
             }
             previewLayer.frame = bounds
         }
@@ -74,6 +92,7 @@ final class PreviewContainerView: UIView {
         // 旋转/分屏切换时 frame 随布局更新；若已被旧容器拆除则重新挂载
         if let previewLayer, previewLayer.superlayer !== layer {
             layer.addSublayer(previewLayer)
+            notifyIfMounted()
         }
         previewLayer?.frame = bounds
     }
