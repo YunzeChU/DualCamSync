@@ -250,6 +250,18 @@ final class ShootingAssistsTests: XCTestCase {
 #if DEBUG && targetEnvironment(simulator)
 /// 挂载真实的快门和取景容器。预览层不连接摄像头，测试不会启动会话或写入相册。
 final class CaptureSurfaceTests: XCTestCase {
+    private final class SurfaceContainer: UIViewController {
+        var firstAppearance: XCTestExpectation?
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            firstAppearance?.fulfill()
+            firstAppearance = nil
+        }
+    }
+
+    private enum MountError: Error { case containerDidNotAppear }
+
     @MainActor
     private func withSurface<V: View>(_ content: V, size: CGSize,
                                       check: (UIView) throws -> Void) async throws {
@@ -257,24 +269,39 @@ final class CaptureSurfaceTests: XCTestCase {
         let host = UIHostingController(rootView: content.frame(width: size.width, height: size.height))
         host.safeAreaRegions = []
         let window = captureTestWindow(bounds: bounds)
-        let container = UIViewController()
-        window.rootViewController = container
+        let container = SurfaceContainer()
         container.addChild(host)
         let surface = try XCTUnwrap(host.view)
         surface.autoresizingMask = []
         surface.frame = bounds
         container.view.addSubview(surface)
         host.didMove(toParent: container)
-        window.isHidden = false
+        let attached = window.windowScene != nil
         defer {
-            window.isHidden = true
-            host.willMove(toParent: nil)
-            surface.removeFromSuperview()
-            host.removeFromParent()
-            window.rootViewController = nil
+            container.firstAppearance = nil
+            if attached {
+                // 整棵测试视图树随窗口释放，隐藏期间不再拆除子控制器或更换根控制器。
+                window.isHidden = true
+            } else {
+                container.beginAppearanceTransition(false, animated: false)
+                container.endAppearanceTransition()
+            }
+        }
+        if attached {
+            // Task.yield() 可能还在同一显示事务内返回。只在真实场景里等 UIKit 的首次显示回调。
+            let appeared = XCTestExpectation(description: "取景测试容器完成首次显示")
+            container.firstAppearance = appeared
+            window.rootViewController = container
+            window.isHidden = false
+            let result = await XCTWaiter.fulfillment(of: [appeared], timeout: 5)
+            guard result == .completed else { throw MountError.containerDidNotAppear }
+        } else {
+            // 无宿主场景时窗口不会自动完成转场。离屏容器显式配对显示和隐藏，仍执行相同断言。
+            container.view.frame = bounds
+            container.beginAppearanceTransition(true, animated: false)
+            container.endAppearanceTransition()
         }
         container.view.layoutIfNeeded()
-        await Task.yield()
         surface.frame = bounds
         surface.setNeedsLayout()
         surface.layoutIfNeeded()
@@ -292,29 +319,66 @@ final class CaptureSurfaceTests: XCTestCase {
     }
 
     @MainActor
+    private func shutterButton(in root: UIView, label: String) throws -> UIButton {
+        let buttons = descendants(UIButton.self, in: root)
+        let matches = buttons.filter { $0.accessibilityLabel == label }
+        XCTAssertEqual(matches.count, 1, "快门「\(label)」应唯一，现有按钮 \(buttons.compactMap(\.accessibilityLabel))")
+        return try XCTUnwrap(matches.first, "未找到快门「\(label)」")
+    }
+
+    private struct ShutterState {
+        let label: String
+        let enabled: Bool
+        var recording = false
+        var starting = false
+        var finishing = false
+        var canStart = true
+        var countingDown = false
+        var parentDisabled = false
+    }
+
+    @MainActor
     func testShutterHitCircleAndActivationDuringStartupRecordingAndFinalization() async throws {
         // 等待首帧期间录制已经开始，仍要能手动停止。录制前准备和收尾则禁止重复触发。
-        let states: [(recording: Bool, starting: Bool, finishing: Bool, enabled: Bool)] = [
-            (false, false, false, true), (false, true, false, false),
-            (true, true, false, true), (true, false, false, true), (false, false, true, false)
+        let states: [ShutterState] = [
+            .init(label: "开始录制", enabled: true),
+            .init(label: "正在准备录制", enabled: false, starting: true),
+            .init(label: "停止录制", enabled: true, recording: true, starting: true, canStart: false),
+            .init(label: "停止录制", enabled: true, recording: true, canStart: false),
+            .init(label: "视频收尾中", enabled: false, finishing: true),
+            .init(label: "开始录制", enabled: false, canStart: false),
+            .init(label: "开始录制", enabled: false, parentDisabled: true),
+            .init(label: "停止录制", enabled: false, recording: true, parentDisabled: true),
+            .init(label: "取消倒计时", enabled: true, canStart: false, countingDown: true),
+            .init(label: "取消倒计时", enabled: false, countingDown: true, parentDisabled: true)
         ]
         for state in states {
             var activations = 0
             let shutter = ShutterButton(input: MeteringInput(), history: ShutterContactHistory(),
                                         isRecording: state.recording, isFinalizing: state.finishing,
-                                        isStarting: state.starting, canStart: !state.recording,
-                                        delay: .off, countingDown: false) { activations += 1 }
-            try await withSurface(shutter, size: CGSize(width: 120, height: 120)) { root in
-                let button = try XCTUnwrap(descendants(UIButton.self, in: root).first)
+                                        isStarting: state.starting, canStart: state.canStart,
+                                        delay: .off, countingDown: state.countingDown) { activations += 1 }
+            let parent = ZStack { shutter }.disabled(state.parentDisabled)
+            try await withSurface(parent, size: CGSize(width: 120, height: 120)) { root in
+                let button = try shutterButton(in: root, label: state.label)
+                XCTAssertTrue(button.isAccessibilityElement, "\(state)")
                 XCTAssertEqual(button.bounds.size, CGSize(width: 84, height: 84))
-                XCTAssertEqual(button.isEnabled, state.enabled)
+                XCTAssertEqual(button.isEnabled, state.enabled, "\(state)")
                 for point in [CGPoint(x: 1, y: 42), CGPoint(x: 83, y: 42),
                               CGPoint(x: 42, y: 1), CGPoint(x: 42, y: 83)] {
                     XCTAssertTrue(button.point(inside: point, with: nil))
                 }
                 XCTAssertFalse(button.point(inside: CGPoint(x: 1, y: 1), with: nil))
-                XCTAssertEqual(button.accessibilityActivate(), state.enabled)
-                XCTAssertEqual(activations, state.enabled ? 1 : 0)
+                XCTAssertEqual(button.accessibilityActivate(), state.enabled, "\(state)")
+                XCTAssertEqual(activations, state.enabled ? 1 : 0, "\(state)")
+                if !state.enabled {
+                    // 模拟 SwiftUI 迟到的 UIKit 属性同步。无可用操作时，辅助功能和键盘都不能绕过。
+                    button.isEnabled = true
+                    XCTAssertFalse(button.isEnabled, "\(state)")
+                    XCTAssertFalse(button.accessibilityActivate(), "\(state)")
+                    button.sendActions(for: .primaryActionTriggered)
+                    XCTAssertEqual(activations, 0, "\(state)")
+                }
             }
         }
     }
@@ -358,7 +422,7 @@ final class CaptureSurfaceTests: XCTestCase {
         }
         try await withSurface(screen, size: size) { root in
             let label = recording ? "停止录制" : "开始录制"
-            let button = try XCTUnwrap(descendants(UIButton.self, in: root).first { $0.accessibilityLabel == label })
+            let button = try shutterButton(in: root, label: label)
             let target = button.convert(button.bounds, to: root)
             XCTAssertEqual(target.midX, controls.shutter.x, accuracy: 0.6)
             XCTAssertEqual(target.midY, controls.shutter.y, accuracy: 0.6)

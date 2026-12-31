@@ -90,6 +90,13 @@ struct CaptureOutputControl: View {
     }
 }
 
+/// 触点按下和抬起必须属于同一个操作。nil 表示当前没有可触发的快门操作。
+private enum ShutterIntent: Equatable {
+    case start(ShutterDelay)
+    case cancelCountdown
+    case stop
+}
+
 /// 取景内的录像快门。红色圆钮在录制中收为圆角方块，玻璃环及点击区域保持不动。
 struct ShutterButton: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -105,7 +112,12 @@ struct ShutterButton: View {
 
     // 合成写入器等待首帧时也可能已经进入录制，必须保留手动结束入口。
     private var preparing: Bool { isStarting && !isRecording }
-    private var enabled: Bool { !preparing && !isFinalizing && (canStart || countingDown || isRecording) }
+    private var intent: ShutterIntent? {
+        guard !preparing, !isFinalizing else { return nil }
+        if countingDown { return .cancelCountdown }
+        if isRecording { return .stop }
+        return canStart ? .start(delay) : nil
+    }
 
     var body: some View {
         ZStack {
@@ -146,9 +158,9 @@ struct ShutterButton: View {
             .accessibilityHidden(true)
             .allowsHitTesting(false)
             .opacity(canStart || countingDown || isRecording || isFinalizing || isStarting ? 1 : 0.44)
-            ShutterTouchButton(input: input, history: history, enabled: enabled,
-                               recording: isRecording, label: label, action: action)
+            ShutterTouchButton(input: input, history: history, intent: intent, label: label, action: action)
                 .frame(width: CaptureControlLayout.shutterDiameter, height: CaptureControlLayout.shutterDiameter)
+                .disabled(intent == nil)
         }
         .frame(width: CaptureControlLayout.shutterDiameter, height: CaptureControlLayout.shutterDiameter)
         .contentShape(Circle())
@@ -200,8 +212,7 @@ struct ShutterTapPath {
 private struct ShutterTouchButton: UIViewRepresentable {
     let input: MeteringInput
     let history: ShutterContactHistory
-    let enabled: Bool
-    let recording: Bool
+    let intent: ShutterIntent?
     let label: String
     let action: () -> Void
 
@@ -214,20 +225,23 @@ private struct ShutterTouchButton: UIViewRepresentable {
     }
 
     func updateUIView(_ button: Surface, context: Context) {
-        if !enabled || button.input !== input || button.recording != recording { button.resetPress() }
+        let available = context.environment.isEnabled ? intent : nil
+        if button.input !== input || button.intent != available { button.resetPress() }
         if button.sequence.history !== history {
             button.resetPress()
             button.sequence = ShutterTouchSequence(history: history)
         }
         button.input = input
-        button.recording = recording
-        button.isEnabled = enabled
+        button.intent = available
+        button.action = available == nil ? nil : action
+        button.isEnabled = available != nil
         button.accessibilityLabel = label
-        button.action = action
     }
 
     static func dismantleUIView(_ button: Surface, coordinator: ()) {
         button.resetPress()
+        button.intent = nil
+        button.isEnabled = false
         button.action = nil
     }
 
@@ -236,15 +250,26 @@ private struct ShutterTouchButton: UIViewRepresentable {
         var action: (() -> Void)?
         private var pressedAction: (() -> Void)?
         private var stopTap = ShutterTapPath()
-        var recording = false
+        var intent: ShutterIntent?
         var sequence = ShutterTouchSequence()
+        private var recording: Bool { intent == .stop }
+        private var canActivate: Bool { intent != nil && isEnabled && action != nil }
+
+        // SwiftUI 会同步环境中的 isEnabled。即使外部重新启用 UIButton，也不能凭空产生快门操作。
+        override var isEnabled: Bool {
+            get { super.isEnabled && intent != nil }
+            set {
+                super.isEnabled = newValue && intent != nil
+                if !super.isEnabled && pressedAction != nil { resetPress() }
+            }
+        }
 
         override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
             ShutterTapPath.contains(point, in: bounds)
         }
 
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-            guard isEnabled, let input, let touch = touches.first,
+            guard canActivate, let input, let touch = touches.first,
                   sequence.begin(input, touchCount: event?.allTouches?.count ?? 0),
                   !recording || stopTap.begin(at: touch.location(in: self), in: bounds) else {
                 resetPress()
@@ -266,7 +291,7 @@ private struct ShutterTouchButton: UIViewRepresentable {
         }
 
         override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-            guard event?.allTouches?.count == 1, let touch = touches.first else { resetPress(); return }
+            guard canActivate, event?.allTouches?.count == 1, let touch = touches.first else { resetPress(); return }
             if recording && (!acceptsIntermediateLocations(touch, event: event) ||
                              !stopTap.move(to: touch.location(in: self), in: bounds)) {
                 resetPress()
@@ -274,7 +299,7 @@ private struct ShutterTouchButton: UIViewRepresentable {
         }
 
         override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-            guard let input, let touch = touches.first else { resetPress(); return }
+            guard canActivate, let input, let touch = touches.first else { resetPress(); return }
             let location = touch.location(in: self)
             let inside = recording
                 ? acceptsIntermediateLocations(touch, event: event) && stopTap.finish(at: location, in: bounds)
@@ -282,7 +307,7 @@ private struct ShutterTouchButton: UIViewRepresentable {
             let accepted = sequence.finish(input, touchCount: event?.allTouches?.count ?? 0, inside: inside)
             let callback = pressedAction
             resetPress()
-            if accepted && isEnabled { callback?() }
+            if accepted && canActivate { callback?() }
         }
 
         override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { resetPress() }
@@ -296,13 +321,13 @@ private struct ShutterTouchButton: UIViewRepresentable {
 
         // VoiceOver、键盘、切换控制直接触发当前可用的快门动作。
         @objc func triggerPrimary(_ sender: UIButton, event: UIEvent?) {
-            guard isEnabled, event?.type != .touches else { return }
+            guard canActivate, event?.type != .touches else { return }
             resetPress()
             action?()
         }
 
         override func accessibilityActivate() -> Bool {
-            guard isEnabled else { return false }
+            guard canActivate else { return false }
             triggerPrimary(self, event: nil)
             return true
         }

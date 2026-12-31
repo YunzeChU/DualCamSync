@@ -568,7 +568,9 @@ struct CameraView: View {
                              isStarting: camera.isStarting, canStart: camera.captureAccessReady,
                              delay: ui.assists.delay, countingDown: pending != nil) {
             // 手指落在“取消”时，即使松开瞬间倒计时已结束也不能误触停录。
-            guard pending == ui.countdown.requestID, recording == camera.isRecording else { return }
+            guard pending == ui.countdown.requestID, recording == camera.isRecording,
+                  !camera.isFinalizing, !camera.isStarting || recording,
+                  !camera.reframeCapture.suspended, !ui.showingPendingRecordings, !ui.showingReframe else { return }
             if pending != nil {
                 ui.countdown.cancel()
             } else if recording {
