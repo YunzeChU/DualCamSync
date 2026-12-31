@@ -2,7 +2,7 @@ import XCTest
 @testable import DualCamSync
 
 final class ShootingPresetTests: XCTestCase {
-    private func configuration(layout: PreviewLayout = .pictureInPicture, hdr: Bool = true,
+    private func configuration(layout: DualCamSync.PreviewLayout = .pictureInPicture, hdr: Bool = true,
                                preset: ResolutionPreset = .uhd30, b: String = "front",
                                mode: RecordingMode = .dualFiles) -> ShootingConfiguration {
         var framing = PiPFraming(primarySlot: .b)
