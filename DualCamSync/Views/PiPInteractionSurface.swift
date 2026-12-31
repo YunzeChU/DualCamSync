@@ -8,6 +8,7 @@ struct PiPInteractionSurface: UIViewRepresentable {
     var enabled: Bool
     var canvas: CGSize
     var framing: PiPFraming
+    var input: MeteringInput
     var onTap: () -> Void
     var onChange: (PiPFraming) -> Void
     var onCommit: () -> Void
@@ -24,6 +25,7 @@ struct PiPInteractionSurface: UIViewRepresentable {
         }
         view.canvas = canvas
         view.framing = framing
+        view.input = input
         view.onTap = onTap
         view.onChange = onChange
         view.onCommit = onCommit
@@ -33,6 +35,8 @@ struct PiPInteractionSurface: UIViewRepresentable {
     final class TouchView: UIView {
         var canvas = CGSize.zero
         var framing = PiPFraming()
+        weak var input: MeteringInput?
+        private var token: UUID?
         var onTap: () -> Void = {}
         var onChange: (PiPFraming) -> Void = { _ in }
         var onCommit: () -> Void = {}
@@ -44,18 +48,27 @@ struct PiPInteractionSurface: UIViewRepresentable {
         private var frozenUntilLift = false
         private var ownership = PiPTouchOwnership()
 
+        override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+            guard super.point(inside: point, with: event) else { return false }
+            let radius = framing.composition.cornerRadius(for: bounds.size)
+            return radius == 0 || UIBezierPath(roundedRect: bounds, cornerRadius: radius).contains(point)
+        }
+
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
             if points.isEmpty {
+                token = input?.beginPiP(localCount: touches.count, totalCount: event?.allTouches?.count ?? 0)
                 anchor = framing
                 firstTime = touches.first?.timestamp ?? 0
             }
             for touch in touches { points[ObjectIdentifier(touch)] = touch.location(in: window) }
             if points.count == 1 { firstPoint = points.values.first }
-            if points.count > 2 { frozenUntilLift = true }
+            // 一个手指在主画面，另一个在小窗时，不把后者误判成交换手势。
+            validateOwnership(in: event)
             updateOwnership()
         }
 
         override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+            validateOwnership(in: event)
             for touch in touches where points[ObjectIdentifier(touch)] != nil {
                 points[ObjectIdentifier(touch)] = touch.location(in: window)
             }
@@ -63,6 +76,7 @@ struct PiPInteractionSurface: UIViewRepresentable {
         }
 
         override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+            validateOwnership(in: event)
             let tracked = touches.filter { points[ObjectIdentifier($0)] != nil }
             guard let last = tracked.first else { return }
             // A fast drag may deliver its only significant displacement at lift.
@@ -77,6 +91,13 @@ struct PiPInteractionSurface: UIViewRepresentable {
             }
             let isTap = !frozenUntilLift && finished == .pending &&
                 PiPTouchOwnership.isTap(duration: last.timestamp - firstTime, travel: travel)
+            if !frozenUntilLift && finished == .pan {
+                let snapped = framing.snappedAfterPan(in: canvas)
+                if framing != snapped {
+                    framing = snapped
+                    onChange(snapped)
+                }
+            }
             reset()
             if isTap { onTap() }
             else if finished != .pending { onCommit() }
@@ -96,9 +117,17 @@ struct PiPInteractionSurface: UIViewRepresentable {
         }
 
         private func reset() {
+            token = nil
             points.removeAll(); firstPoint = nil; pinchDistance = nil
             frozenUntilLift = false
             _ = ownership.finishIfAllTouchesEnded(0)
+        }
+
+        private func validateOwnership(in event: UIEvent?) {
+            // 主画面上后按下的手指即使先抬起，也不能让小窗重新获得本次手势。
+            if input?.owns(token) != true || points.count > 2 || (event?.allTouches?.count ?? 0) > points.count {
+                frozenUntilLift = true
+            }
         }
 
         private var translationMagnitude: CGFloat {

@@ -282,6 +282,28 @@ final class ModeARecorder: NSObject,
 
     // MARK: - 录制控制
 
+    #if targetEnvironment(simulator)
+    // A simulator has neither a MultiCam session nor a guaranteed HEVC encoder.
+    // Only the explicit fixture initializer selects a temporary folder + H.264.
+    private var fixtureFolder: URL?
+
+    convenience init(simulatorFixtureFolder: URL) {
+        self.init()
+        fixtureFolder = simulatorFixtureFolder
+    }
+
+    func submitFixture(_ sample: CMSampleBuffer, videoSlot: CameraSlot?) {
+        precondition(fixtureFolder != nil)
+        let stream: CaptureStream
+        switch videoSlot {
+        case .a: stream = .videoA
+        case .b: stream = .videoB
+        case nil: stream = .audio
+        }
+        mediaQueue.async { self.processSample(sample, stream: stream) }
+    }
+    #endif
+
     /// 开始录制：创建写入器（视频轨在此创建；音轨由音频首帧懒创建）
     /// - Parameters:
     ///   - audioFormat: 麦克风音频格式；**仅用于判断"是否有麦克风"**
@@ -303,7 +325,13 @@ final class ModeARecorder: NSObject,
             // 静默返回 = 录制键点了毫无反应；必须抛错让上层弹窗说明
             throw CameraError.recordingFailed("上一段视频仍在收尾，请稍候")
         }
+        #if targetEnvironment(simulator)
+        let dir = try fixtureFolder ?? RecordingRecoveryStore.prepareOutputDirectory()
+        let sdrCodec: AVVideoCodecType = fixtureFolder == nil ? .hevc : .h264
+        #else
         let dir = try RecordingRecoveryStore.prepareOutputDirectory()
+        let sdrCodec = AVVideoCodecType.hevc
+        #endif
         let url = dir.appendingPathComponent("DCS_\(UUID().uuidString)_composite.mp4")
 
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
@@ -338,7 +366,7 @@ final class ModeARecorder: NSObject,
             adaptorPixelFormat = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
         } else {
             videoSettings = [
-                AVVideoCodecKey: AVVideoCodecType.hevc,
+                AVVideoCodecKey: sdrCodec,
                 AVVideoWidthKey: outputSize.width,
                 AVVideoHeightKey: outputSize.height,
                 // 显式声明输入像素颜色属性（BT.709）：合成器输出的是全范围
@@ -440,6 +468,18 @@ final class ModeARecorder: NSObject,
     /// empty-writer lifecycle tests). The app uses the timestamped overload below.
     func stop() {
         beginStop(atSourceTime: nil, stopSources: nil)
+    }
+
+    /// Read only after the adaptor/input has accepted the samples. No callback
+    /// queue is blocked, and the snapshot retains no pixel or audio buffers.
+    func readProgress(_ completion: @escaping (RecordingProgress.Snapshot) -> Void) {
+        mediaQueue.async { [weak self] in
+            guard let self, self.isRecording, !self.finishing else { return }
+            let value = RecordingProgress.composite(video: self.lastVideoPTS,
+                                                    audioEnd: self.lastAudioEnd,
+                                                    expectsAudio: self.recordingExpectsAudio)
+            DispatchQueue.main.async { completion(value) }
+        }
     }
 
     /// 构图直接进入有界时间线。高频触摸不向媒体队列逐个提交任务，
@@ -826,11 +866,16 @@ final class ModeARecorder: NSObject,
 
     private func processCaptureOutput(_ sampleBuffer: CMSampleBuffer,
                                       from connection: AVCaptureConnection) {
+        let stream: CaptureStream = connection === videoConnA ? .videoA
+            : connection === videoConnB ? .videoB : .audio
+        processSample(sampleBuffer, stream: stream)
+    }
+
+    private func processSample(_ sampleBuffer: CMSampleBuffer, stream: CaptureStream) {
         dispatchPrecondition(condition: .onQueue(mediaQueue))
-        let isA = connection === videoConnA
-        if isA || connection === videoConnB {
+        let isA = stream == .videoA
+        if isA || stream == .videoB {
             guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-            let stream: CaptureStream = isA ? .videoA : .videoB
             let samplePTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
             recordReceived(stream, pts: samplePTS)
             if isA && !didVerifyHDRPipeline {

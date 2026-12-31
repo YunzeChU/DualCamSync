@@ -3,9 +3,28 @@ import UIKit
 
 struct MicrophoneMeterView: View {
     let meter: MicrophoneMeter
+    var compact = false
+    var allowSettings = true
+    @Environment(CameraManager.self) private var camera
+
+    private var currentReading: MicrophoneMeter.Reading {
+        #if DEBUG && targetEnvironment(simulator)
+        if camera.isLensPreviewForTesting {
+            return .init(status: .active, inputName: "内置麦克风", level: 0.62, peak: 0.76)
+        }
+        #endif
+        return meter.reading
+    }
 
     var body: some View {
-        let reading = meter.reading
+        let reading = currentReading
+        if !compact || reading.status != .active {
+            meterView(reading)
+                .allowsHitTesting(reading.status == .permissionDenied && allowSettings)
+        }
+    }
+
+    private func meterView(_ reading: MicrophoneMeter.Reading) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 5) {
                 Image(systemName: reading.status == .permissionDenied ? "mic.slash" : "mic")
@@ -26,20 +45,21 @@ struct MicrophoneMeterView: View {
                 .accessibilityLabel("麦克风输入电平")
                 .accessibilityValue("\(Int(reading.level * 100))%")
             } else {
-                Text(reading.status.message).font(.caption2).foregroundStyle(.secondary)
+                Text(reading.status.message).font(.caption).foregroundStyle(.white.opacity(0.86))
             }
-            if reading.status == .permissionDenied {
+            if reading.status == .permissionDenied && allowSettings {
                 Button("打开设置") {
                     if let url = URL(string: UIApplication.openSettingsURLString) {
                         UIApplication.shared.open(url)
                     }
                 }
-                .font(.caption2)
+                .font(.subheadline.weight(.medium))
+                .frame(minHeight: 44)
             }
         }
         .foregroundStyle(.white)
         .padding(8)
-        .background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 9))
+        .background(.black.opacity(0.67), in: RoundedRectangle(cornerRadius: 9))
         .frame(maxWidth: 180, alignment: .leading)
     }
 }

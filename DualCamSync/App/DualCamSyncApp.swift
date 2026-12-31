@@ -14,9 +14,22 @@ struct DualCamSyncApp: App {
 
     var body: some Scene {
         WindowGroup {
-            CameraView(appDelegate: appDelegate)
-                .preferredColorScheme(.dark)
-                .statusBarHidden(true)
+            #if DEBUG && targetEnvironment(simulator)
+            // 启动测试宿主时不运行真实取景页，避免载入恢复目录或触发权限流程。
+            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+                Color.black.ignoresSafeArea()
+            } else {
+                capture
+            }
+            #else
+            capture
+            #endif
         }
+    }
+
+    private var capture: some View {
+        CameraView(appDelegate: appDelegate)
+            .preferredColorScheme(.dark)
+            .statusBarHidden(true)
     }
 }

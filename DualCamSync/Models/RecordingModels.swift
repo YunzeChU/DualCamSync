@@ -4,7 +4,7 @@ import Foundation
 /// 录制分辨率/帧率档位（全局统一，两路摄像头同规格）
 /// 注：4K60 档已移除——AVCaptureMultiCamSession 双路同时 4K60 会超出
 /// 多摄会话带宽限制（Apple 官方能力矩阵不支持），实测不可用。
-enum ResolutionPreset: String, CaseIterable, Identifiable {
+enum ResolutionPreset: String, CaseIterable, Identifiable, Codable {
     case uhd30 = "4K30"
     case hd60  = "1080P60"
     case hd30  = "1080P30"
@@ -46,7 +46,7 @@ enum ResolutionPreset: String, CaseIterable, Identifiable {
 }
 
 /// 预览布局：上下/左右等分双屏 或 画中画
-enum PreviewLayout: String, CaseIterable, Identifiable {
+enum PreviewLayout: String, CaseIterable, Identifiable, Codable {
     case split            // 等分双屏
     case pictureInPicture // 画中画
 
@@ -67,12 +67,13 @@ enum PreviewLayout: String, CaseIterable, Identifiable {
 }
 
 /// 录制输出模式
-enum RecordingMode: String, CaseIterable, Identifiable {
+enum RecordingMode: String, CaseIterable, Identifiable, Codable {
     case composite = "合成单条"  // 模式A：两路合成为一条 MP4（构图跟随预览布局）
     case dualFiles = "双独立文件" // 模式B：输出两条独立 MP4，同源时间戳对齐
 
     var id: String { rawValue }
-    var displayName: String { rawValue }
+    // rawValue 同时用于保存设置，调整界面名称时保留已有持久化值。
+    var displayName: String { self == .composite ? "合成一条" : "分别保存" }
 
     /// 模式说明（设置面板副标题）
     var detail: String {
@@ -112,6 +113,11 @@ struct PiPComposition: Equatable, Codable {
     var center: CGPoint
     var widthFraction: CGFloat
     var cornerRadiusFraction: CGFloat
+    var appearance = PiPAppearance()
+
+    private enum CodingKeys: String, CodingKey {
+        case center, widthFraction, cornerRadiusFraction, appearance
+    }
 
     static let `default` = PiPComposition(center: CGPoint(x: 0.22, y: 0.20),
                                           widthFraction: 0.26,
@@ -119,6 +125,10 @@ struct PiPComposition: Equatable, Codable {
 
     func size(in canvas: CGSize, videoHeightOverWidth: CGFloat) -> CGSize {
         let width = canvas.width * widthFraction
+        if appearance.form.equalSides {
+            let side = min(width, canvas.height)
+            return CGSize(width: side, height: side)
+        }
         return CGSize(width: width, height: width * videoHeightOverWidth)
     }
 
@@ -126,12 +136,13 @@ struct PiPComposition: Equatable, Codable {
         guard canvas.width.isFinite, canvas.height.isFinite, canvas.width > 0, canvas.height > 0,
               videoHeightOverWidth.isFinite, videoHeightOverWidth > 0 else { return .default }
         guard widthFraction.isFinite, center.x.isFinite, center.y.isFinite,
-              cornerRadiusFraction.isFinite else {
+              cornerRadiusFraction.isFinite, appearance.isValid else {
             return Self.default.clamped(in: canvas, videoHeightOverWidth: videoHeightOverWidth)
         }
         let width = min(max(widthFraction, Self.minimumWidthFraction), Self.maximumWidthFraction)
-        let window = CGSize(width: canvas.width * width,
-                            height: canvas.width * width * videoHeightOverWidth)
+        var candidate = self
+        candidate.widthFraction = width
+        let window = candidate.size(in: canvas, videoHeightOverWidth: videoHeightOverWidth)
         let minX = min(0.5, (window.width / 2 + Self.edgeInset) / canvas.width)
         let maxX = 1 - minX
         let minY = min(0.5, (window.height / 2 + Self.edgeInset) / canvas.height)
@@ -139,7 +150,8 @@ struct PiPComposition: Equatable, Codable {
         return PiPComposition(center: CGPoint(x: min(max(center.x, minX), maxX),
                                              y: min(max(center.y, minY), maxY)),
                               widthFraction: width,
-                              cornerRadiusFraction: min(0.5, max(0, cornerRadiusFraction)))
+                              cornerRadiusFraction: min(0.5, max(0, cornerRadiusFraction)),
+                              appearance: appearance)
     }
 
     /// 预览和输出使用同一个矩形，只有 Core Image 的原点在左下角。
@@ -155,6 +167,17 @@ struct PiPComposition: Equatable, Codable {
     }
 }
 
+extension PiPComposition {
+    /// 兼容此前只存中心、宽度和圆角的构图，保持原有位置与主副顺序。
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        center = try values.decode(CGPoint.self, forKey: .center)
+        widthFraction = try values.decode(CGFloat.self, forKey: .widthFraction)
+        cornerRadiusFraction = try values.decode(CGFloat.self, forKey: .cornerRadiusFraction)
+        appearance = try values.decodeIfPresent(PiPAppearance.self, forKey: .appearance) ?? PiPAppearance()
+    }
+}
+
 /// 一次构图变更同时携带位置、大小和主画面。双文件模式下仅影响预览。
 struct PiPFraming: Equatable, Codable {
     var composition: PiPComposition = .default
@@ -164,7 +187,8 @@ struct PiPFraming: Equatable, Codable {
     var isValid: Bool {
         composition.center.x.isFinite && composition.center.y.isFinite &&
             composition.widthFraction.isFinite && composition.widthFraction > 0 &&
-            composition.cornerRadiusFraction.isFinite && composition.cornerRadiusFraction >= 0
+            composition.cornerRadiusFraction.isFinite && composition.cornerRadiusFraction >= 0 &&
+            composition.appearance.isValid
     }
 
     func clamped(in canvas: CGSize) -> PiPFraming {

@@ -47,6 +47,7 @@ jobs:
             -project DualCamSync.xcodeproj \
             -scheme DualCamSync \
             -destination 'platform=iOS Simulator,name=iPhone 17 Pro' \
+            -resultBundlePath "$RUNNER_TEMP/DualCamSync.xcresult" \
             CODE_SIGNING_ALLOWED=NO
 
       - name: Build unsigned app for device
@@ -83,6 +84,85 @@ jobs:
           Path('build-provenance.json').write_text(json.dumps(data, indent=2))
           PY
 
+      # Export only the named synthetic SwiftUI tests. Keep test bundles and
+      # other attachments out of the downloadable IPA artifact.
+      - name: Collect simulator UI previews
+        id: previews
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess, tempfile
+          from pathlib import Path
+          tests = {
+              'CameraPreviewTests/testPortraitScreens()':
+                  {'MainPortrait', 'FunctionPortrait', 'SettingsPortrait', 'PermissionDenied'},
+              'CameraPreviewTests/testLandscapeScreens()':
+                  {'FunctionLandscape', 'SettingsLandscape', 'RecordingLandscape'},
+              'CameraPreviewTests/testCompactScreens()': {'SmallLargeText', 'SmallLandscape'},
+              'ReframePreviewTests/testPresetSheetShowsCurrentAndSavedViews()': {'Presets'},
+              'ReframePreviewTests/testImportPageWithoutCameraOrPhotoAccess()': {'ReframeImport'},
+              'ReframePreviewTests/testLandscapeEditorWithTwoGeneratedClips()': {'ReframeEdit'},
+          }
+          # XCTest may append an index and UUID before the final extension.
+          name = re.compile(r'DCSPreview-([A-Za-z]+)(?:\.png)?(?:_[0-9]+_[0-9a-fA-F-]{36})?\.png')
+          temp = Path(os.environ['RUNNER_TEMP'])
+          previews = Path('UI-Previews')
+          previews.mkdir()
+          copied = set()
+          for test, allowed in tests.items():
+              ids = (test, 'DualCamSyncTests/' + test, 'DualCamSyncTests.' + test)
+              with tempfile.TemporaryDirectory(dir=temp) as folder:
+                  for index, test_id in enumerate(ids):
+                      root = Path(folder) / str(index)
+                      root.mkdir()
+                      result = subprocess.run([
+                          'xcrun', 'xcresulttool', 'export', 'attachments',
+                          '--path', str(temp / 'DualCamSync.xcresult'), '--test-id', test_id,
+                          '--output-path', str(root)], capture_output=True)
+                      manifest = root / 'manifest.json'
+                      if result.returncode or not manifest.is_file() or manifest.is_symlink():
+                          continue
+                      entries = json.loads(manifest.read_text())
+                      if any(entry.get('testIdentifier') in ids for entry in entries):
+                          break
+                  else:
+                      print(f'::warning::No attachment manifest for {test}')
+                      continue
+                  for entry in entries:
+                      if entry.get('testIdentifier') not in ids:
+                          continue
+                      for item in entry.get('attachments', []):
+                          suggested = item.get('suggestedHumanReadableName', '')
+                          match = name.fullmatch(suggested)
+                          if not match:
+                              for label in allowed:
+                                  prefix = 'DCSPreview-' + label
+                                  if suggested.startswith(prefix):
+                                      shape = re.sub(r'[^._-]', '#', suggested[len(prefix):][:54])
+                                      print(f'::warning::{entry["testIdentifier"]}: {prefix}{shape}')
+                          if not match or match[1] not in allowed or match[1] in copied:
+                              continue
+                          file = item.get('exportedFileName', '')
+                          if Path(file).name != file or not file.lower().endswith('.png'):
+                              continue
+                          source = root / file
+                          if source.is_symlink() or not source.is_file() or source.stat().st_size > 16_000_000:
+                              continue
+                          data = source.read_bytes()
+                          if not data.startswith(b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR'):
+                              continue
+                          (previews / f'DCSPreview-{match[1]}.png').write_bytes(data)
+                          copied.add(match[1])
+          expected = set().union(*tests.values())
+          if copied != expected:
+              print('::warning::Missing simulator previews: ' + ', '.join(sorted(expected - copied)))
+          print(f'Collected {len(copied)} of {len(expected)} simulator previews')
+          if copied:
+              with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+                  print('directory=UI-Previews', file=output)
+          PY
+
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
@@ -90,4 +170,5 @@ jobs:
           path: |
             DualCamSync.ipa
             build-provenance.json
+            ${{ steps.previews.outputs.directory }}
           if-no-files-found: error

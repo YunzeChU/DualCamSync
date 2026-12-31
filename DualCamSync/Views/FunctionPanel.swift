@@ -1,327 +1,185 @@
 import SwiftUI
 
-/// 功能面板（液态玻璃二级菜单）
-/// -------------------------------------------------------------
-/// 收纳原"镜头选择 + 布局切换"等高频拍摄设置：
-///   镜头A / 镜头B / 布局 / 录制模式 / 分辨率
-/// 每个分区为可展开行，展开时选项以原生弹簧动画淡入缩放
-/// （iOS 26 液态玻璃菜单观感）；与另一路不兼容的镜头、
-/// 当前规格不支持的档位自动置灰（需求 10）。
 struct FunctionPanel: View {
+    let canvas: CGSize
+    let countingDown: Bool
+    let onReframe: () -> Void
     let onDismiss: () -> Void
     let onResetPiP: () -> Void
 
-    @Environment(CameraManager.self) private var camera: CameraManager
-    @State private var expanded: String?
-
-    var body: some View {
-        ScrollView(showsIndicators: false) {
-            VStack(spacing: 6) {
-                header
-                cameraSection("镜头 A", slot: .a)
-                cameraSection("镜头 B", slot: .b)
-                layoutSection
-                if camera.layout == .pictureInPicture {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Button(action: onResetPiP) {
-                            Label("恢复默认画中画", systemImage: "arrow.counterclockwise")
-                                .font(.system(size: 14, weight: .medium))
-                                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
-                        }
-                        .disabled(!camera.canEditPiP)
-                        Text("轻点小窗交换，单指拖动，双指缩放")
-                        Text(camera.mode == .composite ? "录制中调整会同步到成片" : "仅调整预览，两路原片各自保存")
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.85))
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 6)
-                }
-                modeSection
-                presetSection
-                if camera.isRecording {
-                    Text("录制中，镜头和录制规格已锁定")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.yellow.opacity(0.8))
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.top, 6)
-                }
-                if camera.isFinalizing {
-                    Text("正在保存视频：设置暂不可用")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.yellow.opacity(0.8))
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.top, 6)
-                }
-            }
-            .padding(16)
-        }
-        .frame(width: 320)   // 固定宽度（内容与玻璃边缘留足呼吸空间）
-        .frame(maxHeight: 540)   // 限高：内容少时贴合内容，横屏下自动 ≤ 屏高
-        .glassPanel(cornerRadius: 28)
+    @Environment(CameraManager.self) private var camera
+    @Environment(ShootingAssists.self) private var assists
+    @Observable private final class Expansion {
+        var key: String?
+        var showingPresets = false
+        var applied = false
+    }
+    @State private var expansion = Expansion()
+    private var locked: Bool {
+        camera.orientationLocked || countingDown || !camera.captureAccessReady
     }
 
-    // MARK: - 分区组件
+    var body: some View {
+        ScrollViewReader { scroll in
+            CapturePanel(title: "功能", onDismiss: onDismiss) {
+                VStack(alignment: .leading, spacing: 8) {
+                    if camera.orientationLocked {
+                        Text(camera.isRecording ? "录制中，镜头和画质已锁定" : "录制正在准备或收尾，暂时无法切换")
+                            .font(.caption.weight(.medium)).foregroundStyle(.yellow)
+                    } else if let issue = camera.missingPermissionSummary {
+                        Text(issue).font(.caption.weight(.medium)).foregroundStyle(.yellow)
+                    }
+                    captureOptions
+                    ForEach(camera.visibleSlots) { slot in
+                        cameraSection(slot)
+                    }
+                    if camera.layout == .pictureInPicture {
+                        disclosure("pip", title: "画中画样式",
+                                   value: camera.pipFraming.composition.appearance.form.title,
+                                   disabled: !camera.canEditPiP || !camera.captureAccessReady)
+                        if expansion.key == "pip" {
+                            PiPAppearanceOptions(canvas: canvas, onReset: onResetPiP)
+                        }
+                    }
+                    disclosure("assists", title: "拍摄辅助", value: assists.summary)
+                    if expansion.key == "assists" { AssistOptions() }
+                    menuRow(title: "拍摄预设", value: "", icon: "bookmark", disabled: locked) {
+                        guard !locked else { return }
+                        expansion.key = nil
+                        expansion.applied = false
+                        expansion.showingPresets = true
+                    }
+                    menuRow(title: "拍后合成", value: camera.isSavingVideos ? "正在保存" : "从相册选两段",
+                            icon: "film.stack", disabled: camera.orientationLocked || countingDown ||
+                            camera.isSavingVideos || camera.reframeCapture.suspended, action: onReframe)
+                }
+            }
+            .onChange(of: expansion.key) { _, key in
+                guard let key else { return }
+                withAnimation(.snappy) { scroll.scrollTo(key, anchor: .top) }
+            }
+        }
+        .sheet(isPresented: Binding(get: { expansion.showingPresets },
+                                    set: { expansion.showingPresets = $0 }),
+               onDismiss: { if expansion.applied { onDismiss() } }) {
+            ShootingPresetSheet(camera: camera, countingDown: countingDown) { expansion.applied = true }
+        }
+    }
 
-    /// 镜头选择分区（A / B 各一个）
-    private func cameraSection(_ title: String,
-                               slot: CameraSlot) -> some View {
+    private var captureOptions: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            heading("成片方式")
+            CaptureChoices(values: RecordingMode.allCases, selected: camera.mode,
+                           label: { $0.displayName }, enabled: { _ in !locked }) { mode in
+                guard !locked else { return }
+                expansion.key = nil
+                camera.setMode(mode)
+            }
+            heading("画质 · 分辨率与每秒帧数")
+            CaptureChoices(values: ResolutionPreset.allCases, selected: camera.preset,
+                           label: { "\($0.displayName) \($0.fps)" },
+                           enabled: { !locked && camera.presetAvailability[$0] == true }) { preset in
+                guard !locked, camera.presetAvailability[preset] == true else { return }
+                expansion.key = nil
+                camera.setPreset(preset)
+            }
+            heading(camera.mode == .composite ? "成片布局" : "取景布局 · 不改变原片")
+            CaptureChoices(values: PreviewLayout.allCases, selected: camera.layout,
+                           label: { $0.displayName }, enabled: { _ in !locked }) { layout in
+                guard !locked else { return }
+                expansion.key = nil
+                camera.setLayout(layout)
+            }
+        }
+    }
+
+    private func heading(_ text: String) -> some View {
+        Text(text).font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.88))
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private func cameraSection(_ slot: CameraSlot) -> some View {
         let key = "cam-\(slot.id)"
         let current = slot == .a ? camera.cameraA : camera.cameraB
         let other = slot == .a ? camera.cameraB : camera.cameraA
         return VStack(spacing: 4) {
-            sectionHeader(key: key, title: title, value: current?.fullName ?? "—") {
-                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                    expanded = expanded == key ? nil : key
-                }
-            }
-            if expanded == key {
-                VStack(spacing: 2) {
-                    ForEach(camera.availableCameras) { option in
-                        // 与另一路同设备、或组合探测不兼容 → 置灰
-                        let usable = other.map {
-                            $0.id != option.id
-                                && CameraPairProbe.shared.canUseTogether($0, option)
-                        } ?? true
-                        let isCurrent = option.id == current?.id
-                        optionRow(title: option.fullName,
-                                  systemImage: option.systemImage,
-                                  usable: usable,
-                                  isCurrent: isCurrent) {
-                            camera.selectCamera(option, for: slot)
-                            onDismiss()
+            disclosure(key, title: camera.lensLabel(for: slot), value: "", disabled: locked)
+            if expansion.key == key && !locked {
+                ForEach(camera.availableCameras) { option in
+                    let usable = other.map {
+                        $0.id != option.id && CameraPairProbe.shared.canUseTogether($0, option)
+                    } ?? true
+                    let selected = option.id == current?.id
+                    Button {
+                        guard !locked && usable && !selected else { return }
+                        camera.selectCamera(option, for: slot)
+                        onDismiss()
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: option.systemImage).frame(width: 22)
+                            Text(option.fullName).fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                            if selected { Image(systemName: "checkmark").foregroundStyle(.yellow) }
                         }
+                        .font(.subheadline.weight(.medium))
+                        .frame(minHeight: 44)
+                        .padding(.horizontal, 12)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .opacity(usable || selected ? 1 : 0.48)
+                    .disabled(!usable || selected)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
-                .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .top)))
             }
         }
     }
 
-    /// 布局分区：分屏 / 画中画
-    private var layoutSection: some View {
-        let key = "layout"
-        return VStack(spacing: 4) {
-            sectionHeader(key: key, title: "布局", value: camera.layout.displayName) {
-                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                    expanded = expanded == key ? nil : key
-                }
-            }
-            if expanded == key {
-                VStack(spacing: 2) {
-                    ForEach(PreviewLayout.allCases) { layout in
-                        Button {
-                            camera.setLayout(layout)
-                            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                                expanded = nil
-                            }
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: layout.systemImage)
-                                    .font(.system(size: 14))
-                                    .frame(width: 22)
-                                Text(layout.displayName)
-                                    .font(.system(size: 14, weight: .medium))
-                                Spacer()
-                                if camera.layout == layout {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 12, weight: .bold))
-                                        .foregroundStyle(.yellow)
-                                }
-                            }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
-                            .background(camera.layout == layout ? Color.white.opacity(0.14) : Color.clear,
-                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(camera.isRecording || camera.isFinalizing)
-                        .opacity((camera.isRecording || camera.isFinalizing) ? 0.35 : 1)
-                    }
-                }
-                .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .top)))
-            }
+    private func disclosure(_ key: String, title: String, value: String, disabled: Bool = false) -> some View {
+        menuRow(title: title, value: value, key: key, disabled: disabled) {
+            withAnimation(.snappy) { expansion.key = expansion.key == key ? nil : key }
         }
+        .id(key)
+        .accessibilityHint(expansion.key == key ? "轻点收起" : "轻点展开")
     }
 
-    /// 录制模式分区：合成单条 / 双独立文件
-    private var modeSection: some View {
-        let key = "mode"
-        return VStack(spacing: 4) {
-            sectionHeader(key: key, title: "录制模式", value: camera.mode.displayName) {
-                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                    expanded = expanded == key ? nil : key
-                }
-            }
-            if expanded == key {
-                VStack(spacing: 2) {
-                    ForEach(RecordingMode.allCases) { mode in
-                        Button {
-                            camera.setMode(mode)
-                            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                                expanded = nil
-                            }
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: mode == .composite ? "square.split.2x1" : "rectangle.stack")
-                                    .font(.system(size: 14))
-                                    .frame(width: 22)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(mode.displayName)
-                                        .font(.system(size: 14, weight: .medium))
-                                    Text(mode.detail)
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(.white.opacity(0.55))
-                                }
-                                Spacer()
-                                if camera.mode == mode {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 12, weight: .bold))
-                                        .foregroundStyle(.yellow)
-                                }
-                            }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
-                            .background(camera.mode == mode ? Color.white.opacity(0.14) : Color.clear,
-                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(camera.isRecording || camera.isFinalizing)
-                        .opacity((camera.isRecording || camera.isFinalizing) ? 0.35 : 1)
-                    }
-                }
-                .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .top)))
-            }
-        }
-    }
-
-    /// 分辨率/帧率分区：不支持档位自动置灰
-    private var presetSection: some View {
-        let key = "preset"
-        return VStack(spacing: 4) {
-            sectionHeader(key: key, title: "分辨率 / 帧率",
-                          value: "\(camera.preset.displayName) \(camera.preset.frameRateText)") {
-                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                    expanded = expanded == key ? nil : key
-                }
-            }
-            if expanded == key {
-                VStack(spacing: 2) {
-                    ForEach(ResolutionPreset.allCases) { preset in
-                        let available = camera.presetAvailability[preset] ?? false
-                        Button {
-                            camera.setPreset(preset)
-                            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                                expanded = nil
-                            }
-                        } label: {
-                            HStack(spacing: 10) {
-                                Text(preset.displayName)
-                                    .font(.system(size: 14, weight: .medium))
-                                Text(preset.frameRateText)
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.white.opacity(0.55))
-                                Spacer()
-                                if camera.preset == preset {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 12, weight: .bold))
-                                        .foregroundStyle(.yellow)
-                                }
-                            }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
-                            .background(camera.preset == preset ? Color.white.opacity(0.14) : Color.clear,
-                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!available || camera.isRecording || camera.isFinalizing)
-                        .opacity(available ? 1 : 0.35)
-                    }
-                }
-                .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .top)))
-            }
-        }
-    }
-
-    /// 可展开分区头：标题 + 当前值 + 旋转箭头
-    private func sectionHeader(key: String,
-                               title: String,
-                               value: String,
-                               action: @escaping () -> Void) -> some View {
+    private func menuRow(title: String, value: String, icon: String? = nil,
+                         key: String? = nil, disabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack {
-                Text(title)
-                    .font(.system(size: 15, weight: .semibold))
-                Spacer()
-                Text(value)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.6))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.6))
-                    .rotationEffect(.degrees(expanded == key ? 180 : 0))
-                    .animation(.spring(response: 0.3, dampingFraction: 0.8), value: expanded == key)
+            HStack(spacing: 8) {
+                if let icon { Image(systemName: icon).frame(width: 20) }
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) {
+                        Text(title).fixedSize()
+                        Spacer(minLength: 0)
+                        if !value.isEmpty { detail(value).fixedSize() }
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(title)
+                        if !value.isEmpty { detail(value) }
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Image(systemName: key == nil ? "chevron.right" : "chevron.down")
+                    .font(.caption.weight(.semibold))
+                    .rotationEffect(.degrees(key != nil && expansion.key == key ? 180 : 0))
+                    .accessibilityHidden(true)
             }
-            .foregroundStyle(.white)
+            .multilineTextAlignment(.leading)
+            .font(.subheadline.weight(.semibold))
+            .padding(.vertical, 6)
             .padding(.horizontal, 12)
-            .padding(.vertical, 11)
-            .background(Color.white.opacity(0.08),
-                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.68 : 1)
     }
 
-    /// 通用选项行（置灰 + 当前项高亮 + 对勾）
-    private func optionRow(title: String,
-                           systemImage: String,
-                           usable: Bool,
-                           isCurrent: Bool,
-                           action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
-                Image(systemName: systemImage)
-                    .font(.system(size: 14))
-                    .frame(width: 22)
-                Text(title)
-                    .font(.system(size: 14, weight: .medium))
-                Spacer()
-                if isCurrent {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(.yellow)
-                }
-            }
-            .foregroundStyle(.white)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .background(isCurrent ? Color.white.opacity(0.14) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .disabled(!usable || isCurrent)
-        .opacity(usable ? 1 : 0.35)
-    }
-
-    private var header: some View {
-        HStack {
-            Text("功能")
-                .font(.system(size: 18, weight: .bold))
-                .foregroundStyle(.white)
-            Spacer()
-            Button(action: onDismiss) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 32, height: 32)
-                    .background(.white.opacity(0.15), in: Circle())
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.bottom, 8)
+    private func detail(_ value: String) -> some View {
+        Text(value).font(.subheadline.weight(.medium)).foregroundStyle(.white.opacity(0.88))
     }
 }

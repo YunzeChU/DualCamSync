@@ -1,35 +1,142 @@
 import SwiftUI
+import UIKit
 
-/// Liquid Glass 液态玻璃统一修饰器
-/// -------------------------------------------------------------
-/// 硬性约束：所有控件/面板一律使用原生 .glassEffect()，
-/// 禁止用模拟磨砂（如 .ultraThinMaterial）替代。
-///
-/// iOS 26 的玻璃材质会实时采样底层内容（这里是双摄预览画面），
-/// 自动呈现动态模糊与折射效果；配合大圆角即可获得原生相机观感。
 extension View {
-
-    /// 面板容器（功能面板 / 设置面板）
-    /// 用户要求（真机验证）：液态玻璃背景在真机上渲染为**胶囊形**，
-    /// clipShape(RoundedRectangle) 无法裁成圆角矩形 → **直接不要背景**，
-    /// 且**不用任何替代材质**。面板内容（分区/行/文字）完整保留，
-    /// 仅去掉玻璃底，让面板直接浮在预览画面上。
-    func glassPanel(cornerRadius: CGFloat = 28) -> some View {
-        self
-    }
-
-    /// 玻璃胶囊（镜头角标 / 状态条）
     func glassCapsule() -> some View {
-        self
-            .glassEffect(.regular)
-            .clipShape(Capsule())
+        background {
+            Capsule().fill(.black.opacity(0.35))
+                .glassEffect(.regular, in: .capsule)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+/// 取景页的安全区来自真实窗口。面板与快门共用同一组边界，避免小屏横向时互相覆盖。
+struct CapturePanelLayout {
+    let frame: CGRect
+    let landscape: Bool
+    let shadeStart: CGFloat
+
+    static func bottomBarInset(_ insets: UIEdgeInsets) -> CGFloat { max(46, insets.bottom + 12) }
+    static func sideBarInset(_ insets: UIEdgeInsets) -> CGFloat { max(18, insets.right) }
+
+    init(size: CGSize, insets: UIEdgeInsets, recording: Bool) {
+        landscape = size.width > size.height
+        let top = max(8, insets.top + 4) + (recording ? 46 : 0)
+        let leading = max(4, insets.left + 4)
+        let trailing = landscape ? Self.sideBarInset(insets) + 94 : max(4, insets.right + 4)
+        let bottom = landscape ? max(12, insets.bottom + 6) : Self.bottomBarInset(insets) + 94
+        let areaWidth = max(0, size.width - leading - trailing)
+        let areaHeight = max(0, size.height - top - bottom)
+        let width = min(374, areaWidth)
+        let height = min(600, areaHeight)
+        let x = leading + (areaWidth - width) * (landscape ? 1 : 0.5)
+        let y = top + (areaHeight - height) * (landscape ? 0.5 : 1)
+        frame = CGRect(x: x, y: y, width: width, height: height)
+        shadeStart = min(1, max(0, landscape ? x / max(1, size.width) : y / max(1, size.height)))
     }
 
-    /// 玻璃圆形按钮
-    func glassCircle(size: CGFloat) -> some View {
-        self
-            .frame(width: size, height: size)
-            .glassEffect(.regular)
-            .clipShape(Circle())
+    var shade: LinearGradient {
+        LinearGradient(stops: [
+            .init(color: .black.opacity(0.18), location: 0),
+            .init(color: .black.opacity(0.81), location: shadeStart),
+            .init(color: .black.opacity(0.88), location: 1)
+        ], startPoint: landscape ? .leading : .top, endPoint: landscape ? .trailing : .bottom)
+    }
+}
+
+/// 标题和关闭键固定，滚动区可随安全区缩短。单独的透明命中层拦截面板空白，
+/// 避免误点下方的取景或收起遮罩。玻璃效果只用于小控件。
+struct CapturePanel<Content: View>: View {
+    let title: String
+    let onDismiss: () -> Void
+    private let content: Content
+    @Environment(CameraManager.self) private var camera
+
+    init(title: String, onDismiss: @escaping () -> Void, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.onDismiss = onDismiss
+        self.content = content()
+    }
+
+    var body: some View {
+        VStack(spacing: 6) {
+            HStack {
+                Text(title).font(.title3.bold()).accessibilityAddTraits(.isHeader)
+                Spacer()
+                GlassIconButton(systemImage: "xmark", size: 44, action: onDismiss)
+                    .accessibilityLabel("关闭\(title)")
+            }
+            .padding(.horizontal, 16)
+            if camera.isRecording, let alert = recordingAlert {
+                Label(alert, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.yellow)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+            }
+            ScrollView(.vertical, showsIndicators: true) {
+                content
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 16)
+            }
+            .scrollIndicators(.visible)
+            .scrollIndicatorsFlash(onAppear: true)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .foregroundStyle(.white)
+        .background {
+            Color.clear.contentShape(Rectangle()).onTapGesture {}.accessibilityHidden(true)
+        }
+        .accessibilityAction(.escape, onDismiss)
+    }
+
+    private var recordingAlert: String? {
+        if camera.recordingStorage.snapshot.isLow { return camera.recordingStorage.snapshot.hint }
+        return camera.recordingProgressHint ?? camera.pressureHint ?? camera.degradationBanner
+    }
+}
+
+/// 常用选项一次轻点即切换，较大文字改为逐行显示。
+struct CaptureChoices<Item: Hashable>: View {
+    let values: [Item]
+    let selected: Item
+    let label: (Item) -> String
+    var enabled: (Item) -> Bool = { _ in true }
+    let select: (Item) -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        let layout = typeSize >= .xxLarge
+            ? AnyLayout(VStackLayout(spacing: 5))
+            : AnyLayout(HStackLayout(spacing: 5))
+        layout {
+            ForEach(values, id: \.self) { value in
+                let active = value == selected
+                let available = enabled(value)
+                Button {
+                    if available && !active { select(value) }
+                } label: {
+                    Text(label(value))
+                        .font(.subheadline.weight(.semibold))
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 5)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .foregroundStyle(active ? Color.black : Color.white)
+                        .background(active ? Color.yellow : Color.white.opacity(0.12),
+                                    in: RoundedRectangle(cornerRadius: 12))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!available)
+                .opacity(available || active ? 1 : 0.48)
+                .accessibilityAddTraits(active ? .isSelected : [])
+            }
+        }
     }
 }

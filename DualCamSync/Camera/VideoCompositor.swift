@@ -20,8 +20,15 @@ final class VideoCompositor {
     private var poolHeight: Int32 = 0
     private var poolFormat: OSType = 0
 
-    /// 只在尺寸或圆角变化时更新遮罩，平移和交换不需要重画。
-    private var pipMaskCache: (key: String, mask: CIImage)?
+    /// 仅缓存最后一套局部坐标遮罩及边框。平移或交换时不重建，不引用相机帧。
+    private struct WindowDecoration {
+        let size: CGSize
+        let radius: CGFloat
+        let appearance: PiPAppearance
+        let mask: CIImage?
+        let rim: CIImage?
+    }
+    private var decoration: WindowDecoration?
 
     /// 合成一帧画面
     /// - Parameter framing: 当前帧对应的小窗位置、宽度、圆角和主副顺序。
@@ -131,77 +138,69 @@ final class VideoCompositor {
         return imageA.composited(over: imageB).cropped(to: target)
     }
 
-    /// 画中画：主画面全屏，副画面悬浮小窗。
-    /// 小窗位置、宽度和圆角都从 CameraView 的统一归一化构图换算；B 路源画面
-    /// aspectFill 铺满小窗即完成"上下内容裁切"。
-    /// - Parameter composition: 小窗中心相对目标画面的归一化位置（y 从顶部算）、
-    ///   宽度比例与圆角比例。位置/尺寸都在目标画布内 clamp。
-    ///   预览小窗是圆角矩形（SwiftUI `.clipShape(RoundedRectangle(18))`），
-    ///   成片必须同样圆角才能"预览 = 成片"；Core Image 无路径裁剪，
-    ///   用圆角 alpha 遮罩（CIBlendWithAlphaMask）实现。
+    /// 预览与成片按同一尺寸居中裁切。小窗画面可半透明，边框始终绘制在内侧。
     private func makePiP(main: CIImage, pip: CIImage, target: CGRect,
                          composition: PiPComposition) -> CIImage {
         let mainImage = aspectFill(main, into: target)
-        let subRect = composition.rect(in: target.size, originAtBottom: true)
-        var pipImage = aspectFill(pip, into: subRect)
-        // 圆角：与预览小窗视觉一致（半径按小窗宽度等比换算）
-        if composition.cornerRadiusFraction > 0 {
-            let radius = subRect.width * composition.cornerRadiusFraction
-            let mask = roundedRectMask(size: subRect.size, cornerRadius: radius)
-            // 滤镜输入使用同一坐标系：把 mask（原点 0,0）平移到
-            // pipImage.extent（= subRect）的原点，避免圆角错位
-            let maskShifted = mask.transformed(by: CGAffineTransform(
-                translationX: pipImage.extent.minX, y: pipImage.extent.minY))
-            // 透明背景：圆角外区域显示它（透明 = 露出主画面）
-            let clearBg = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 0))
-                .cropped(to: pipImage.extent)
-            pipImage = pipImage.applyingFilter("CIBlendWithAlphaMask", parameters: [
-                kCIInputBackgroundImageKey: clearBg,
-                kCIInputMaskImageKey: maskShifted,
+        let rect = composition.rect(in: target.size, originAtBottom: true)
+        var image = aspectFill(pip, into: rect)
+        let style = windowDecoration(size: rect.size, composition: composition)
+        let shift = CGAffineTransform(translationX: rect.minX, y: rect.minY)
+        if let mask = style.mask {
+            let clear = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 0)).cropped(to: rect)
+            image = image.applyingFilter("CIBlendWithAlphaMask", parameters: [
+                kCIInputBackgroundImageKey: clear,
+                kCIInputMaskImageKey: mask.transformed(by: shift)
             ])
         }
-        return pipImage.composited(over: mainImage).cropped(to: target)
+        if let rim = style.rim {
+            image = rim.transformed(by: shift).composited(over: image)
+        }
+        return image.composited(over: mainImage).cropped(to: target)
     }
 
-    /// 生成白色圆角矩形遮罩（黑底透明外，供 CIBlendWithAlphaMask 挖圆角）。
-    /// 尺寸+圆角不变时复用缓存，避免每帧重画。
-    private func roundedRectMask(size: CGSize, cornerRadius: CGFloat) -> CIImage {
-        let width = max(Int(size.width.rounded(.up)), 1)
-        let height = max(Int(size.height.rounded(.up)), 1)
-        let radius = min(cornerRadius, CGFloat(min(width, height)) / 2)
-        let key = "\(size.width)x\(size.height)-\(radius)"
-        if let cache = pipMaskCache, cache.key == key {
-            return cache.mask
+    private func windowDecoration(size: CGSize, composition: PiPComposition) -> WindowDecoration {
+        let appearance = composition.appearance
+        let radius = composition.cornerRadius(for: size)
+        if let cached = decoration, cached.size == size, cached.radius == radius,
+           cached.appearance == appearance { return cached }
+
+        let bounds = CGRect(origin: .zero, size: size)
+        let alpha = CGFloat(appearance.opacity)
+        let mask = radius > 0 || alpha < 1
+            ? filledShape(rect: bounds, radius: radius, color: CIColor(red: 1, green: 1, blue: 1, alpha: alpha))
+            : nil
+        var rim: CIImage?
+        let inset = appearance.border.width(in: size)
+        if inset > 0 {
+            let tint = appearance.tint.rgb
+            let outline = filledShape(rect: bounds, radius: radius,
+                                      color: CIColor(red: tint.r, green: tint.g, blue: tint.b, alpha: 1))
+            let clear = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 0)).cropped(to: bounds)
+            let inner = filledShape(rect: bounds.insetBy(dx: inset, dy: inset),
+                                    radius: max(0, radius - inset),
+                                    color: CIColor(red: 1, green: 1, blue: 1, alpha: 1))
+            rim = clear.applyingFilter("CIBlendWithAlphaMask", parameters: [
+                kCIInputBackgroundImageKey: outline,
+                kCIInputMaskImageKey: inner.composited(over: clear)
+            ]).cropped(to: bounds)
         }
-        // 实时缩放时避免反复分配 4K 小窗蒙版的整块 CPU 位图。
-        let extent = CGRect(origin: .zero, size: size)
-        if let mask = CIFilter(name: "CIRoundedRectangleGenerator", parameters: [
-            "inputExtent": CIVector(cgRect: extent),
+        let next = WindowDecoration(size: size, radius: radius, appearance: appearance,
+                                    mask: mask, rim: rim)
+        decoration = next
+        return next
+    }
+
+    /// 使用 Core Image 矢量生成器，连续缩放不反复开辟整块 CPU 位图。
+    private func filledShape(rect: CGRect, radius: CGFloat, color: CIColor) -> CIImage {
+        if radius > 0, let rounded = CIFilter(name: "CIRoundedRectangleGenerator", parameters: [
+            "inputExtent": CIVector(cgRect: rect),
             "inputRadius": radius,
-            "inputColor": CIColor(red: 1, green: 1, blue: 1, alpha: 1)
-        ])?.outputImage?.cropped(to: extent) {
-            pipMaskCache = (key, mask)
-            return mask
+            "inputColor": color
+        ])?.outputImage {
+            return rounded.cropped(to: rect)
         }
-        var data = [UInt8](repeating: 0, count: width * height * 4)
-        if let ctx = CGContext(data: &data, width: width, height: height,
-                               bitsPerComponent: 8, bytesPerRow: width * 4,
-                               space: CGColorSpaceCreateDeviceRGB(),
-                               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
-            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
-            let rect = CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height))
-            ctx.addPath(CGPath(roundedRect: rect,
-                               cornerWidth: radius, cornerHeight: radius, transform: nil))
-            ctx.fillPath()
-            if let cgImage = ctx.makeImage() {
-                let mask = CIImage(cgImage: cgImage)
-                pipMaskCache = (key, mask)
-                return mask
-            }
-        }
-        // 兜底：整块不透明（无圆角，功能仍可用）
-        return CIImage(color: CIColor(red: 1, green: 1, blue: 1, alpha: 1))
-            .cropped(to: CGRect(origin: .zero, size: size))
+        return CIImage(color: color).cropped(to: rect)
     }
 
     /// 将图片 aspect-fill 铺满目标矩形（缩放 + 居中裁剪）

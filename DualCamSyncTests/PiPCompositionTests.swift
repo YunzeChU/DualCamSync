@@ -8,29 +8,8 @@ import XCTest
 final class PiPCompositionTests: XCTestCase {
     func testCompositePixelsFollowSwapMovementAndScaleAcrossFrames() throws {
         // Solid black A and white B make the active source unambiguous without a device.
-        func solid(_ byte: UInt8) throws -> CVPixelBuffer {
-            var result: CVPixelBuffer?
-            let attributes = [kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()]
-            XCTAssertEqual(CVPixelBufferCreate(kCFAllocatorDefault, 320, 180,
-                kCVPixelFormatType_32BGRA, attributes as CFDictionary, &result), kCVReturnSuccess)
-            let buffer = try XCTUnwrap(result)
-            XCTAssertEqual(CVPixelBufferLockBaseAddress(buffer, []), kCVReturnSuccess)
-            defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
-            let data = try XCTUnwrap(CVPixelBufferGetBaseAddress(buffer))
-            let stride = CVPixelBufferGetBytesPerRow(buffer)
-            for row in 0..<180 {
-                let pixels = data.advanced(by: row * stride).assumingMemoryBound(to: UInt8.self)
-                for x in 0..<320 {
-                    pixels[x * 4] = byte
-                    pixels[x * 4 + 1] = byte
-                    pixels[x * 4 + 2] = byte
-                    pixels[x * 4 + 3] = 255
-                }
-            }
-            return buffer
-        }
-        let black = try solid(0)
-        let white = try solid(255)
+        let black = try SyntheticMedia.solid(0)
+        let white = try SyntheticMedia.solid(255)
         let compositor = VideoCompositor()
         func sample(_ framing: PiPFraming) throws -> [Bool] {
             let output = try XCTUnwrap(compositor.composite(frameA: black, frameB: white,

@@ -167,6 +167,35 @@ final class CameraManager {
     var availableCameras: [CameraOption] = []
     var cameraA: CameraOption?
     var cameraB: CameraOption?
+    #if DEBUG && targetEnvironment(simulator)
+    private(set) var isLensPreviewForTesting = false
+
+    /// 仅提供模拟器界面测试所需的显示值，不发现或启动摄像头，不持久化设置。
+    func configureLensPreviewForTesting() {
+        isLensPreviewForTesting = true
+        captureAccess = CaptureAccess()
+        _ = captureAccess.begin(supported: true)
+        captureAccess.requestFinished()
+        _ = captureAccess.authorize(camera: .authorized, microphone: .authorized, active: true, busy: false)
+        presetAvailability = Dictionary(uniqueKeysWithValues: ResolutionPreset.allCases.map { ($0, true) })
+        isDolbyVisionAvailable = true
+        dolbyVisionEnabled = true
+        isSpatialAudioAvailable = true
+        preset = .uhd30
+        mode = .dualFiles
+        layout = .pictureInPicture
+        pipFraming = PiPFraming()
+        exposureBias = [0.3, 0]
+    }
+
+    func configureDeniedPreviewForTesting() {
+        isLensPreviewForTesting = true
+        captureAccess = CaptureAccess()
+        _ = captureAccess.begin(supported: true)
+        captureAccess.requestFinished()
+        _ = captureAccess.authorize(camera: .denied, microphone: .denied, active: true, busy: false)
+    }
+    #endif
     var preset: ResolutionPreset = .uhd30
     var layout: PreviewLayout = .pictureInPicture   // 默认画中画
     var mode: RecordingMode = .dualFiles
@@ -189,9 +218,9 @@ final class CameraManager {
     let recordingStorage = RecordingStorageGuard()
     var interfaceOrientation: UIInterfaceOrientation = .portrait
 
-    /// 拍摄地点开关（保存视频时把定位写入视频元数据；需要定位权限）
-    /// 默认关闭：不主动申请定位权限，只有用户打开开关并保存时才请求
+    /// 仅主动打开开关时可请求权限。保存时只为相册中的视频添加地点。
     var includeLocation = false
+    private(set) var locationPolicy = RecordingLocationPolicy()
 
     /// 各档位在"当前双摄组合"下的可用性（UI 置灰用）
     var presetAvailability: [ResolutionPreset: Bool] = [:]
@@ -208,13 +237,21 @@ final class CameraManager {
     var error: CameraError?
     var degradationBanner: String?
     let microphoneMeter = MicrophoneMeter()
-    var pendingVideoURLs: [URL] = RecordingRecoveryStore.pendingAtLaunch()
-    private var alreadySavedVideoURLs = RecordingRecoveryStore.savedLocalCopies()
+    var pendingVideoURLs: [URL] = []
+    private var alreadySavedVideoURLs: Set<URL> = []
     private var savingVideoURLs: Set<URL> = []
     private var importJobs: [() -> Void] = []
     private var importingVideo: URL?
     private var finalizationTask: UIBackgroundTaskIdentifier = .invalid
     private var recordingWarning: String?
+    private(set) var recordingProgressHint: String?
+    #if DEBUG && targetEnvironment(simulator)
+    func configurePreviewWarningsForTesting() {
+        recordingProgressHint = "A 路文件写入进度停滞，未自动停录"
+        systemMonitor.updateTemperature(.serious)
+    }
+    #endif
+    @ObservationIgnored private var writingProgress: RecordingProgress?
     var isSavingVideos: Bool { !savingVideoURLs.isEmpty }
     var hasVideosToRetry: Bool {
         !Self.videosEligibleForRetry(pendingVideoURLs, alreadySaved: alreadySavedVideoURLs).isEmpty
@@ -231,7 +268,13 @@ final class CameraManager {
     private var audioInput: AVCaptureDeviceInput?
     private var audioMeterOutput: AVCaptureAudioDataOutput?
     private let audioMeterTap = MicrophoneMeterTap()
-    private var didStart = false
+    private var captureAccess = CaptureAccess()
+    var captureAccessReady: Bool { captureAccess.phase == .ready }
+    var missingPermissionSummary: String? { captureAccess.missing }
+    var isPermissionRestricted: Bool { captureAccess.restricted }
+    private var mayReconfigure: Bool {
+        captureAccessReady && !orientationLocked && !reframeCapture.suspended && !applyingShootingPreset
+    }
     private var elapsedTimer: Timer?
     // 模式B（双文件）输出
     private var movieOutputA: AVCaptureMovieFileOutput?
@@ -268,6 +311,23 @@ final class CameraManager {
         mode == .dualFiles ? videoConnection(of: movieOutputB) : compositeVideoConnB
     }
 
+    /// Settings must describe the active recording route, even when a saved
+    /// preference is temporarily unavailable with this pair of lenses.
+    func supportsStabilization(_ slot: CameraSlot) -> Bool {
+        #if DEBUG && targetEnvironment(simulator)
+        if isLensPreviewForTesting { return true }
+        #endif
+        guard let a = activeVideoConnA, let b = activeVideoConnB else { return false }
+        return (slot == .a ? a : b).isVideoStabilizationSupported
+    }
+
+    var spatialAudioActive: Bool {
+        #if DEBUG && targetEnvironment(simulator)
+        if isLensPreviewForTesting { return mode == .dualFiles && isSpatialAudioAvailable && spatialAudioEnabled }
+        #endif
+        return mode == .dualFiles && audioInput?.multichannelAudioMode == .firstOrderAmbisonics
+    }
+
     /// 从任意捕获输出中取出"启用中的视频连接"
     /// 注意：AVCaptureConnection 没有 mediaType 属性，必须经 inputPorts 判断媒体类型
     private func videoConnection(of output: AVCaptureOutput?) -> AVCaptureConnection? {
@@ -286,42 +346,46 @@ final class CameraManager {
     private final class LocationDelegate: NSObject, CLLocationManagerDelegate {
         weak var manager: CameraManager?
         func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-            switch manager.authorizationStatus {
-            case .authorizedWhenInUse, .authorizedAlways:
-                // 授权后单次获取一个位置即可（拍摄地点不需要持续跟踪）
-                manager.requestLocation()
-            default:
-                break
-            }
+            guard let owner = self.manager, owner.locationPolicy.authorization != manager.authorizationStatus ||
+                    owner.locationPolicy.accuracy != manager.accuracyAuthorization else { return }
+            owner.requestLocationIfNeeded()
         }
         func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-            self.manager?.lastLocation = locations.last
+            guard let owner = self.manager else { return }
+            owner.synchronizeLocationConsent()
+            if owner.captureAccessReady,
+               let location = owner.locationPolicy.permitted(locations.last, generation: owner.locationPolicy.generation) {
+                owner.lastLocation = location
+            }
         }
         func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
             // 定位失败不阻塞录制与保存：视频正常保存，只是不带拍摄地点
         }
     }
 
-    private let locationManager = CLLocationManager()
+    @ObservationIgnored private lazy var locationManager = CLLocationManager()
     private var lastLocation: CLLocation?
     private let locationDelegate = LocationDelegate()
 
-    /// 请求定位权限 + 单次获取位置。
-    /// 只在"用户打开拍摄地点开关"或"保存时开关仍开且未授权"时调用，
-    /// 不与应用启动同批弹窗（需求：权限延迟到保存场景，避免启动即打扰）。
-    private func requestLocationIfNeeded() {
-        switch locationManager.authorizationStatus {
-        case .notDetermined, .denied, .restricted:
-            locationManager.delegate = locationDelegate
-            // 拍摄地点不需要高精度，百米级即可，省电且无需高精度权限
-            locationManager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+    /// Even while the authorization callback is pending, re-check the system
+    /// state before accepting coordinates or handing them to Photos.
+    private func synchronizeLocationConsent() {
+        if locationPolicy.update(enabled: includeLocation, authorization: locationManager.authorizationStatus,
+                                 accuracy: locationManager.accuracyAuthorization) {
+            lastLocation = nil
+            if !locationPolicy.canUseLocation { locationManager.stopUpdatingLocation() }
+        }
+    }
+
+    private func requestLocationIfNeeded(explicit: Bool = false) {
+        synchronizeLocationConsent()
+        switch locationPolicy.request(explicit: explicit, captureReady: captureAccessReady) {
+        case .askPermission:
             locationManager.requestWhenInUseAuthorization()
-        case .authorizedWhenInUse, .authorizedAlways:
-            // 已授权：主动单次取位刷新 lastLocation（外部审查 P4——原先
-            // 此分支什么都不做，保存时用的是可能 nil 或陈旧的 lastLocation）
+        case .locate:
             locationManager.desiredAccuracy = kCLLocationAccuracyHundredMeters
             locationManager.requestLocation()
-        @unknown default:
+        case .none:
             break
         }
     }
@@ -329,14 +393,30 @@ final class CameraManager {
     /// 最近 10 分钟内取得的定位才视为有效（外部审查 P4：陈旧定位不应写入
     /// 新录制的视频元数据；超期/缺失返回 nil，保存时不带地点并提示）
     private func freshLocation() -> CLLocation? {
-        guard let loc = lastLocation,
-              Date().timeIntervalSince(loc.timestamp) < 600 else { return nil }
-        return loc
+        synchronizeLocationConsent()
+        return locationPolicy.permitted(lastLocation, generation: locationPolicy.generation)
     }
 
     // MARK: - 初始化
 
     init() {
+        prepareForLaunch()
+    }
+
+    #if DEBUG && targetEnvironment(simulator)
+    init(previewOnly: Bool) {
+        if !previewOnly { prepareForLaunch() }
+    }
+    #endif
+
+    private func prepareForLaunch() {
+        pendingVideoURLs = RecordingRecoveryStore.pendingAtLaunch()
+        alreadySavedVideoURLs = RecordingRecoveryStore.savedLocalCopies()
+        pipFraming = PiPFraming.restored()
+        // Make the opt-out reachable even before camera/mic authorization.
+        // No location or permission request is made during this read.
+        includeLocation = UserDefaults.standard.bool(forKey: SettingsKey.includeLocation)
+        synchronizeLocationConsent()
         locationDelegate.manager = self
         locationManager.delegate = locationDelegate
         // 预览层在 init 中创建（session 为声明时初始化的 let，此处可安全访问）
@@ -350,32 +430,41 @@ final class CameraManager {
 
     /// 应用启动时调用：权限 -> 枚举镜头 -> 默认组合 -> 配置会话
     func start() {
-        guard !didStart else { return }
-        didStart = true
-        startMicrophoneMeter()
-
+        guard captureAccess.phase == .idle else { return }
         isMultiCamSupported = AVCaptureMultiCamSession.isMultiCamSupported
-        guard isMultiCamSupported else {
+        guard captureAccess.begin(supported: isMultiCamSupported) else {
             error = .multiCamUnsupported
             return
         }
+        requestPermissions { [weak self] in
+            self?.captureAccess.requestFinished()
+            self?.recoverCapturePermissionsIfNeeded()
+        }
+    }
 
+    func recoverCapturePermissionsIfNeeded() {
+        #if DEBUG && targetEnvironment(simulator)
+        guard !isLensPreviewForTesting else { return }
+        #endif
+        guard captureAccess.phase == .waiting,
+              captureAccess.authorize(camera: AVCaptureDevice.authorizationStatus(for: .video),
+                                      microphone: AVCaptureDevice.authorizationStatus(for: .audio),
+                                      active: UIApplication.shared.applicationState == .active,
+                                      busy: orientationLocked || reframeCapture.suspended) else { return }
         discoverCameras()
         // 恢复上次设置（镜头按 uniqueID 从可用列表找回；找不到保持 nil，
         // 由 pickDefaultCameras 兜底）。标量档位等由 applyConfiguration
         // 内的 ensurePresetSupported 在设备不支持下自动降级。
         restoreSettings()
         if cameraA == nil || cameraB == nil { pickDefaultCameras() }
+        // 按设备身份恢复。缺失的镜头被替换后，旧的锁定与补偿不应套用到新镜头。
+        let defaults = UserDefaults.standard
+        if cameraA?.id != defaults.string(forKey: SettingsKey.cameraA) { resetLensControls(for: .a) }
+        if cameraB?.id != defaults.string(forKey: SettingsKey.cameraB) { resetLensControls(for: .b) }
 
-        requestPermissions { [weak self] granted in
-            guard let self else { return }
-            guard granted else {
-                self.error = .permissionDenied
-                return
-            }
-            self.applyConfiguration()
-            self.systemMonitor.start()
-        }
+        applyConfiguration()
+        startMicrophoneMeter()
+        systemMonitor.start()
     }
 
     /// 枚举全部可用镜头（后置超广角/广角/长焦 + 前置）
@@ -440,27 +529,44 @@ final class CameraManager {
 
     // MARK: - 权限
 
-    private func requestPermissions(completion: @escaping (Bool) -> Void) {
-        // 启动只依赖相机+麦克风；相册"写入"权限延迟到保存视频时再申请
-        // （需求：相册只申请写入权限，且不能因相册被拒而打不开预览）
-        AVCaptureDevice.requestAccess(for: .video) { videoOK in
-            AVCaptureDevice.requestAccess(for: .audio) { audioOK in
-                DispatchQueue.main.async {
-                    completion(videoOK && audioOK)
-                }
+    private func requestPermissions(completion: @escaping () -> Void) {
+        // 只在首次确认时询问。相册写入仍推迟到实际保存时。
+        Task { @MainActor in
+            for type in [AVMediaType.video, .audio] where AVCaptureDevice.authorizationStatus(for: type) == .notDetermined {
+                _ = await AVCaptureDevice.requestAccess(for: type)
             }
+            completion()
         }
     }
 
     // MARK: - 会话配置（任何设置变化都走这里全量重配）
 
+    @ObservationIgnored private var configurationID = UUID()
+    @ObservationIgnored private var applyingShootingPreset = false
+    @ObservationIgnored private let editorSessionQueue = DispatchQueue(label: "com.dualcamsync.reframe.capture")
+    @ObservationIgnored private var deferredConfiguration = false
+    private(set) var reframeCapture = ReframeCaptureState()
+
     private func applyConfiguration() {
+        guard captureAccessReady, !orientationLocked, !applyingShootingPreset else { return }
+        if reframeCapture.suspended {
+            deferredConfiguration = true
+            return
+        }
+        if let failure = configureSession() { error = failure }
+    }
+
+    /// 返回本次配置的结果。应用命名预设时先验证并决定是否回滚，再更新保存值。
+    private func configureSession() -> CameraError? {
+        guard captureAccessReady else { return .permissionDenied }
         guard isMultiCamSupported,
               let camA = cameraA,
-              let camB = cameraB else { return }
+              let camB = cameraB else { return .captureDeviceUnavailable("双摄") }
         // 录制中不允许改动会话结构；收尾中同样不允许（录制器还在异步写文件，
         // 此刻 teardownSession 会拆掉会话导致最后一帧丢失/回调错乱）
-        guard !isRecording, !isFinalizing else { return }
+        guard !orientationLocked else { return .configurationFailed("录制期间不能切换摄像头") }
+        configurationID = UUID()
+        observeRuntimeErrors(for: configurationID)
 
         // 降级闭环：配置前先校验当前档位可用性，不可用先自动降级再配置，
         // 避免 applyFormat 直接抛错（需求：不支持的规格自动置灰/降级）
@@ -476,10 +582,13 @@ final class CameraManager {
         do {
             let inputA = try AVCaptureDeviceInput(device: camA.device)
             let inputB = try AVCaptureDeviceInput(device: camB.device)
-            guard session.canAddInput(inputA), session.canAddInput(inputB) else {
+            guard session.canAddInput(inputA) else {
                 throw CameraError.comboUnsupported("\(camA.fullName) + \(camB.fullName)")
             }
             session.addInput(inputA)
+            guard session.canAddInput(inputB) else {
+                throw CameraError.comboUnsupported("\(camA.fullName) + \(camB.fullName)")
+            }
             session.addInput(inputB)
 
             // Data-output pixel formats depend on the source activeFormat.
@@ -493,7 +602,7 @@ final class CameraManager {
             case .dualFiles:
                 try attachDualFileOutputs(videoInputA: inputA, videoInputB: inputB)
             case .composite:
-                attachCompositeOutputs(videoInputA: inputA, videoInputB: inputB)
+                try attachCompositeOutputs(videoInputA: inputA, videoInputB: inputB)
             }
 
             // 多摄会话中每台设备可独立配置 activeFormat。模式B的HDR不能
@@ -543,8 +652,15 @@ final class CameraManager {
             applyOrientation()
             try refreshDolbyCapability()
             attachMicrophoneMeterTapIfPossible()
+            // 附加电平输出已先自行回退。系统压力仅提示，不能据此停录或切换档位。
+            if applyingShootingPreset, session.hardwareCost > 1 {
+                throw CameraError.configurationFailed("预设超出当前设备的双摄硬件能力")
+            }
 
             session.commitConfiguration()
+            if applyingShootingPreset, session.hardwareCost > 1 {
+                return .configurationFailed("预设超出当前设备的双摄硬件能力")
+            }
             bindRotation(inputA.device, slot: .a, layer: previewLayerA)
             bindRotation(inputB.device, slot: .b, layer: previewLayerB)
             session.startRunning()
@@ -564,13 +680,15 @@ final class CameraManager {
             let aOK = previewConnA != nil
             let bOK = previewConnB != nil
             if !aOK || !bOK {
-                if previewRetryCount < 1 {
+                if previewRetryCount < 1, !applyingShootingPreset {
                     previewRetryCount += 1
+                    let attempt = configurationID
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                        guard self?.configurationID == attempt else { return }
                         self?.applyConfiguration()
                     }
                 } else {
-                    error = .configurationFailed(
+                    return .configurationFailed(
                         "预览层建立失败（A 路\(Self.describeFailure(previewConnA, lastFailure: lastPreviewFailureA))、"
                         + "B 路\(Self.describeFailure(previewConnB, lastFailure: lastPreviewFailureB))）")
                 }
@@ -582,10 +700,11 @@ final class CameraManager {
                 // startRunning 后补设 videoRotationAngle 依然有效且安全。
                 applyOrientation()
             }
+            return nil
         } catch {
             session.commitConfiguration()
             session.stopRunning()
-            self.error = (error as? CameraError) ?? .configurationFailed(error.localizedDescription)
+            return (error as? CameraError) ?? .configurationFailed(error.localizedDescription)
         }
     }
 
@@ -797,8 +916,9 @@ final class CameraManager {
 
     private func hdrFormats(for device: AVCaptureDevice,
                             width: Int32,
-                            height: Int32) -> [AVCaptureDevice.Format] {
-        let targetFPS = Double(preset.fps)
+                            height: Int32,
+                            fps: Int? = nil) -> [AVCaptureDevice.Format] {
+        let targetFPS = Double(fps ?? preset.fps)
         return device.formats.filter { format in
             guard format.isMultiCamSupported,
                   format.supportedColorSpaces.contains(.HLG_BT2020) else { return false }
@@ -994,11 +1114,10 @@ final class CameraManager {
                                        videoInputB: AVCaptureDeviceInput) throws {
         let outA = AVCaptureMovieFileOutput()
         let outB = AVCaptureMovieFileOutput()
-        guard session.canAddOutput(outA), session.canAddOutput(outB) else {
-            throw CameraError.configurationFailed("无法添加录像输出")
+        for output in [outA, outB] {
+            guard session.canAddOutput(output) else { throw CameraError.configurationFailed("无法添加录像输出") }
+            session.addOutput(output)
         }
-        session.addOutput(outA)
-        session.addOutput(outB)
         movieOutputA = outA
         movieOutputB = outB
 
@@ -1043,7 +1162,7 @@ final class CameraManager {
     // MARK: - 模式A：合成单条（视频数据输出 + AVAssetWriter）
 
     private func attachCompositeOutputs(videoInputA: AVCaptureDeviceInput,
-                                        videoInputB: AVCaptureDeviceInput) {
+                                        videoInputB: AVCaptureDeviceInput) throws {
         let outA = AVCaptureVideoDataOutput()
         let outB = AVCaptureVideoDataOutput()
         let outAudio = AVCaptureAudioDataOutput()
@@ -1061,9 +1180,10 @@ final class CameraManager {
         outB.setSampleBufferDelegate(modeARecorder, queue: modeARecorder.videoQueueB)
         outAudio.setSampleBufferDelegate(modeARecorder, queue: modeARecorder.audioQueue)
 
-        session.addOutput(outA)
-        session.addOutput(outB)
-        session.addOutput(outAudio)
+        for output in [outA, outB, outAudio] as [AVCaptureOutput] {
+            guard session.canAddOutput(output) else { throw CameraError.configurationFailed("无法添加合成输出") }
+            session.addOutput(output)
+        }
 
         // 每个数据输出同样会自动为两路视频建连：关闭不属于自己的那路
         compositeVideoConnA = constrainDataOutput(outA, keep: videoInputA)
@@ -1182,7 +1302,7 @@ final class CameraManager {
     }
 
     private func applyOrientation() {
-        guard !orientationLocked else { return }
+        guard !orientationLocked, !reframeCapture.suspended else { return }
         for slot in CameraSlot.allCases {
             let preview = slot == .a ? previewConnA : previewConnB
             let layer = slot == .a ? previewLayerA : previewLayerB
@@ -1524,6 +1644,7 @@ final class CameraManager {
 
     /// 把全部用户可调设置写入 UserDefaults（第二次打开保留上次状态）
     private func persistSettings() {
+        guard !applyingShootingPreset else { return }
         let d = UserDefaults.standard
         d.set(preset.rawValue, forKey: SettingsKey.preset)
         d.set(layout.rawValue, forKey: SettingsKey.layout)
@@ -1564,9 +1685,10 @@ final class CameraManager {
             exposureLockState = v.map(\.boolValue)
         }
         if let v = d.array(forKey: SettingsKey.exposureBias) as? [NSNumber], v.count == 2 {
-            exposureBias = v.map(\.floatValue)
+            exposureBias = v.map { $0.floatValue.isFinite ? $0.floatValue : 0 }
         }
         if d.object(forKey: SettingsKey.includeLocation) != nil { includeLocation = d.bool(forKey: SettingsKey.includeLocation) }
+        requestLocationIfNeeded()
         if let id = d.string(forKey: SettingsKey.cameraA),
            let opt = availableCameras.first(where: { $0.id == id }) { cameraA = opt }
         if let id = d.string(forKey: SettingsKey.cameraB),
@@ -1576,41 +1698,43 @@ final class CameraManager {
     // MARK: - 对外设置方法（全部在非录制状态下生效）
 
     func setPreset(_ newValue: ResolutionPreset) {
-        guard !isRecording, !isFinalizing, preset != newValue else { return }
+        guard mayReconfigure, preset != newValue else { return }
         preset = newValue
         applyConfiguration()
         persistSettings()
     }
 
     func setLayout(_ newValue: PreviewLayout) {
-        guard !isRecording, !isFinalizing, layout != newValue else { return }
+        guard mayReconfigure, layout != newValue else { return }
         layout = newValue
         persistSettings()
     }
 
     func setMode(_ newValue: RecordingMode) {
-        guard !isRecording, !isFinalizing, mode != newValue else { return }
+        guard mayReconfigure, mode != newValue else { return }
         mode = newValue
         applyConfiguration()
         persistSettings()
     }
 
     func setDolbyVision(_ enabled: Bool) {
-        guard !isRecording, !isFinalizing, dolbyVisionEnabled != enabled else { return }
+        guard mayReconfigure, dolbyVisionEnabled != enabled else { return }
         dolbyVisionEnabled = enabled
         applyConfiguration()
         persistSettings()
     }
 
     func setSpatialAudio(_ enabled: Bool) {
-        guard !isRecording, !isFinalizing, spatialAudioEnabled != enabled else { return }
+        guard mayReconfigure, spatialAudioEnabled != enabled else { return }
         spatialAudioEnabled = enabled
-        applyConfiguration()
+        // Disabling the saved preference while using the composite recorder
+        // must not tear down the current stereo session.
+        if mode == .dualFiles && (enabled || spatialAudioActive) { applyConfiguration() }
         persistSettings()
     }
 
     func setStabilization(_ enabled: Bool, slot: CameraSlot) {
-        guard !isRecording, !isFinalizing, stabilizationEnabled[slot.index] != enabled else { return }
+        guard mayReconfigure, stabilizationEnabled[slot.index] != enabled else { return }
         stabilizationEnabled[slot.index] = enabled
         applyStabilization()
         persistSettings()
@@ -1618,14 +1742,16 @@ final class CameraManager {
 
     /// 拍摄地点开关（打开时若未授权则立即请求一次定位权限）
     func setIncludeLocation(_ on: Bool) {
+        guard (!on || captureAccessReady), !reframeCapture.suspended else { return }
+        guard !orientationLocked else { return }
         includeLocation = on
-        if on { requestLocationIfNeeded() }
-        persistSettings()
+        requestLocationIfNeeded(explicit: on)
+        UserDefaults.standard.set(on, forKey: SettingsKey.includeLocation)
     }
 
     /// 更换某路镜头（先做组合校验，不支持的组合直接拒绝并提示）
     func selectCamera(_ option: CameraOption, for slot: CameraSlot) {
-        guard !isRecording, !isFinalizing else { return }
+        guard mayReconfigure, device(for: slot)?.uniqueID != option.id else { return }
         let other = (slot == .a) ? cameraB : cameraA
         // 不能与另一路选择同一台设备（同一输入无法同时挂两路）
         if let other, option.id == other.id {
@@ -1637,79 +1763,189 @@ final class CameraManager {
             return
         }
         if slot == .a { cameraA = option } else { cameraB = option }
-        // 换镜头后复位两路的对焦/曝光锁定（与曝光补偿）
-        focusLockState = [false, false]
-        exposureLockState = [false, false]
-        exposureBias = [0, 0]
+        resetLensControls(for: slot)
         applyConfiguration()
         persistSettings()
     }
 
-    // MARK: - 曝光（每路独立）
-
-    /// 手动曝光补偿（每路独立）
-    /// -------------------------------------------------------------
-    /// 修复"调整曝光补偿直接闪退"：
-    ///  1. Swift 标准库 min/max 遇到 NaN 会触发 precondition failure 崩溃，
-    ///     设备未就绪时 min/maxExposureTargetBias 可能返回 NaN——改为
-    ///     手动 if 比较（对 NaN 安全）+ 有限性校验，绝不再直接 min/max；
-    ///  2. setExposureTargetBias 属于设备配置类调用：加 lockForConfiguration
-    ///     包裹，避免部分机型/系统在未锁定状态下调用触发异常。
-    func setExposureBias(_ value: Float, slot: CameraSlot) {
-        guard let device = device(for: slot) else { return }
-        var clamped = value
-        if !clamped.isFinite { clamped = 0 }
-        let lo = device.minExposureTargetBias
-        let hi = device.maxExposureTargetBias
-        if lo.isFinite && hi.isFinite && lo <= hi {
-            if clamped < lo { clamped = lo }
-            if clamped > hi { clamped = hi }
-        }
-        // lock 失败直接返回（绝不能对未锁定设备调用 unlock——NSException 闪退）
-        guard (try? device.lockForConfiguration()) != nil else { return }
-        device.setExposureTargetBias(clamped, completionHandler: nil)
-        device.unlockForConfiguration()
-        exposureBias[slot.index] = clamped
-        // 曝光补偿滑块拖动高频触发，只写本键避免每次全量写盘
-        UserDefaults.standard.set(exposureBias, forKey: SettingsKey.exposureBias)
+    func resetLensControls(for slot: CameraSlot) {
+        focusLockState[slot.index] = false
+        exposureLockState[slot.index] = false
+        exposureBias[slot.index] = 0
     }
 
-    /// 该路曝光补偿可调范围（守卫：无效范围一律回退默认，避免 Slider 构造崩溃）
-    func exposureBiasRange(for slot: CameraSlot) -> ClosedRange<Float> {
-        guard let device = device(for: slot) else { return -2...2 }
-        let lo = device.minExposureTargetBias
-        let hi = device.maxExposureTargetBias
-        guard lo.isFinite, hi.isFinite, lo <= hi else { return -2...2 }
-        return lo...hi
+    // MARK: - 曝光（每路独立）
+
+    /// 这些操作只改变相机参数，录制时不触发会话重配，也不修改预览连接。
+    var canAdjustLensControls: Bool {
+        (captureAccessReady || isRecording) && !isStarting && !isFinalizing && !reframeCapture.suspended
+    }
+
+    @discardableResult
+    func setExposureBias(_ value: Float, slot: CameraSlot) -> Bool {
+        guard canAdjustLensControls, let device = device(for: slot),
+              let range = exposureBiasRange(for: slot), value.isFinite,
+              (try? device.lockForConfiguration()) != nil else { return false }
+        let clamped = min(max(value, range.lowerBound), range.upperBound)
+        device.setExposureTargetBias(clamped, completionHandler: nil)
+        device.unlockForConfiguration()
+        if exposureBias[slot.index] != clamped {
+            exposureBias[slot.index] = clamped
+            if !applyingShootingPreset {
+                UserDefaults.standard.set(exposureBias, forKey: SettingsKey.exposureBias)
+            }
+        }
+        return true
+    }
+
+    /// 无法确认范围时禁用控件，不能用假定的 ±2 EV 调用硬件 API。
+    func exposureBiasRange(for slot: CameraSlot) -> ClosedRange<Float>? {
+        #if DEBUG && targetEnvironment(simulator)
+        if isLensPreviewForTesting { return -2...2 }
+        #endif
+        guard let device = device(for: slot) else { return nil }
+        return LensMetering.biasRange(minimum: device.minExposureTargetBias,
+                                      maximum: device.maxExposureTargetBias)
     }
 
     func device(for slot: CameraSlot) -> AVCaptureDevice? {
         (slot == .a ? cameraA : cameraB)?.device
     }
 
+    var visibleSlots: [CameraSlot] {
+        layout == .pictureInPicture && pipFraming.primarySlot == .b ? [.b, .a] : [.a, .b]
+    }
+
+    func role(for slot: CameraSlot) -> String {
+        if layout == .pictureInPicture { return pipFraming.primarySlot == slot ? "主画面" : "小窗" }
+        if interfaceOrientation.isLandscape { return slot == .a ? "左侧" : "右侧" }
+        return slot == .a ? "上方" : "下方"
+    }
+
+    func lensLabel(for slot: CameraSlot) -> String {
+        let camera = slot == .a ? cameraA : cameraB
+        let name = camera?.displayName ?? lensID(for: slot).flatMap { lensName(forID: $0) } ?? "未连接"
+        return "\(role(for: slot)) · \(name)（\(slot.displayName)）"
+    }
+
+    private func lensID(for slot: CameraSlot) -> String? {
+        #if DEBUG && targetEnvironment(simulator)
+        if isLensPreviewForTesting { return slot == .a ? "preview.wide" : "preview.front" }
+        #endif
+        return (slot == .a ? cameraA : cameraB)?.id
+    }
+
+    func lensName(forID id: String) -> String? {
+        #if DEBUG && targetEnvironment(simulator)
+        if isLensPreviewForTesting {
+            if id == "preview.wide" { return "后置广角" }
+            if id == "preview.front" { return "前置相机" }
+        }
+        #endif
+        return availableCameras.first { $0.id == id }?.displayName
+    }
+
     // MARK: - 对焦 / 曝光锁定（每路对焦、曝光各自独立）
 
     // 固定焦点镜头可能始终报告 .locked，只有能切回自动模式时才显示可控锁。
     func supportsFocusLock(_ slot: CameraSlot) -> Bool {
+        #if DEBUG && targetEnvironment(simulator)
+        if isLensPreviewForTesting { return true }
+        #endif
         guard let device = device(for: slot) else { return false }
         return device.isFocusModeSupported(.locked) && device.isFocusModeSupported(.continuousAutoFocus)
     }
 
     func supportsExposureLock(_ slot: CameraSlot) -> Bool {
+        #if DEBUG && targetEnvironment(simulator)
+        if isLensPreviewForTesting { return true }
+        #endif
         guard let device = device(for: slot) else { return false }
         return device.isExposureModeSupported(.locked) && device.isExposureModeSupported(.continuousAutoExposure)
     }
 
     func setFocusLock(_ locked: Bool, slot: CameraSlot) {
-        guard !orientationLocked, supportsFocusLock(slot), focusLockState[slot.index] != locked else { return }
+        guard canAdjustLensControls, supportsFocusLock(slot), focusLockState[slot.index] != locked else { return }
         applyLocks(slot: slot, focus: locked, exposure: nil)
         persistSettings()
     }
 
     func setExposureLock(_ locked: Bool, slot: CameraSlot) {
-        guard !orientationLocked, supportsExposureLock(slot), exposureLockState[slot.index] != locked else { return }
+        guard canAdjustLensControls, supportsExposureLock(slot), exposureLockState[slot.index] != locked else { return }
         applyLocks(slot: slot, focus: nil, exposure: locked)
         persistSettings()
+    }
+
+    private func updateLocks(from device: AVCaptureDevice, slot: CameraSlot) {
+        // 单次自动模式会先完成一次调整，然后进入锁定；调整期间也允许再次长按解锁。
+        focusLockState[slot.index] = supportsFocusLock(slot)
+            && (device.focusMode == .locked || device.focusMode == .autoFocus)
+        exposureLockState[slot.index] = supportsExposureLock(slot)
+            && (device.exposureMode == .locked || device.exposureMode == .autoExpose)
+    }
+
+    /// 输入来自实际预览层的设备坐标。长按时优先在目标点完成一次调整后锁定。
+    /// 不支持点选的通道只能锁定当前值，不支持锁定的通道继续自动调整。
+    func meter(at point: CGPoint, slot: CameraSlot, holding: Bool) -> String? {
+        guard canAdjustLensControls, session.isRunning, !session.isInterrupted,
+              layout == .split || pipFraming.primarySlot == slot,
+              LensMetering.isDevicePoint(point), let device = device(for: slot) else { return nil }
+        let index = slot.index
+        let release = focusLockState[index] || exposureLockState[index]
+        let focus = LensMetering.Capability(
+            point: device.isFocusPointOfInterestSupported,
+            continuous: device.isFocusModeSupported(.continuousAutoFocus),
+            single: device.isFocusModeSupported(.autoFocus),
+            lock: device.isFocusModeSupported(.locked)
+        ).action(holding: holding, release: release, locked: focusLockState[index])
+        let exposure = LensMetering.Capability(
+            point: device.isExposurePointOfInterestSupported,
+            continuous: device.isExposureModeSupported(.continuousAutoExposure),
+            single: device.isExposureModeSupported(.autoExpose),
+            lock: device.isExposureModeSupported(.locked)
+        ).action(holding: holding, release: release, locked: exposureLockState[index])
+
+        guard focus != .unchanged || exposure != .unchanged else {
+            if release { return "已锁定，长按解锁" }
+            if !holding, exposureBiasRange(for: slot) != nil { return "上下滑动调曝光" }
+            showDegradationBanner("\(lensLabel(for: slot))不支持\(holding ? "锁定" : "点选")")
+            return nil
+        }
+        guard (try? device.lockForConfiguration()) != nil else {
+            showDegradationBanner("\(role(for: slot))相机正忙，请重试")
+            return nil
+        }
+        switch focus {
+        case .followPoint, .lockAfterAdjusting:
+            device.focusPointOfInterest = point
+            device.focusMode = focus == .followPoint ? .continuousAutoFocus : .autoFocus
+        case .lockCurrent: device.focusMode = .locked
+        case .unlock: device.focusMode = .continuousAutoFocus
+        case .unchanged: break
+        }
+        switch exposure {
+        case .followPoint, .lockAfterAdjusting:
+            device.exposurePointOfInterest = point
+            device.exposureMode = exposure == .followPoint ? .continuousAutoExposure : .autoExpose
+        case .lockCurrent: device.exposureMode = .locked
+        case .unlock: device.exposureMode = .continuousAutoExposure
+        case .unchanged: break
+        }
+        device.unlockForConfiguration()
+        if holding {
+            updateLocks(from: device, slot: slot)
+            UserDefaults.standard.set(focusLockState, forKey: SettingsKey.focusLock)
+            UserDefaults.standard.set(exposureLockState, forKey: SettingsKey.exposureLock)
+            switch (focusLockState[index], exposureLockState[index]) {
+            case (true, true): return "对焦与曝光锁定"
+            case (true, false): return "对焦锁定"
+            case (false, true): return "曝光锁定"
+            case (false, false): return release ? "已解锁" : "未能锁定"
+            }
+        }
+        if focus == .unchanged { return "测光" }
+        if exposure == .unchanged { return "对焦" }
+        return "对焦与测光"
     }
 
     private func applyLocks(slot: CameraSlot, focus: Bool?, exposure: Bool?) {
@@ -1723,8 +1959,7 @@ final class CameraManager {
         let canExpose = supportsExposureLock(slot)
         // 先设置设备，再回读最终状态；获取配置锁失败时也不保留虚假的成功状态。
         defer {
-            focusLockState[index] = canFocus && device.focusMode == .locked
-            exposureLockState[index] = canExpose && device.exposureMode == .locked
+            updateLocks(from: device, slot: slot)
         }
         guard (focus != nil && canFocus) || (exposure != nil && canExpose) else { return }
         guard (try? device.lockForConfiguration()) != nil else {
@@ -1743,20 +1978,25 @@ final class CameraManager {
     private func restoreDeviceCaptureStates() {
         for slot in CameraSlot.allCases {
             applyLocks(slot: slot, focus: focusLockState[slot.index], exposure: exposureLockState[slot.index])
-            if exposureBias[slot.index] != 0 {
-                setExposureBias(exposureBias[slot.index], slot: slot)
+            // 切回同一物理设备时旧 EV 可能仍在，目标值为零也必须应用。
+            if !setExposureBias(exposureBias[slot.index], slot: slot) {
+                let actual = device(for: slot)?.exposureTargetBias ?? 0
+                exposureBias[slot.index] = actual.isFinite ? actual : 0
             }
         }
+        guard !applyingShootingPreset else { return }
         UserDefaults.standard.set(focusLockState, forKey: SettingsKey.focusLock)
         UserDefaults.standard.set(exposureLockState, forKey: SettingsKey.exposureLock)
+        UserDefaults.standard.set(exposureBias, forKey: SettingsKey.exposureBias)
     }
 
     // MARK: - 录制
 
-    private(set) var pipFraming = PiPFraming.restored()
+    private(set) var pipFraming = PiPFraming()
 
     var canEditPiP: Bool {
-        layout == .pictureInPicture && !isStarting && !isFinalizing
+        (captureAccessReady || captureAccess.phase == .idle) && !reframeCapture.suspended &&
+            layout == .pictureInPicture && !isStarting && !isFinalizing
     }
 
     /// 预览立即显示。合成录制按同一采集时钟更新构图，双文件原片始终独立。
@@ -1776,6 +2016,7 @@ final class CameraManager {
 
     /// 开始录制：按当前布局/方向/规格启动对应录制器
     func startRecording() {
+        guard !reframeCapture.suspended else { return }
         guard !isRecording, !isFinalizing else {
             if isFinalizing {
                 // 上一段还在收尾（约 1 秒）：明确提示，避免"点了没反应"
@@ -1787,6 +2028,7 @@ final class CameraManager {
         // first video/audio samples. Its writer-start callback starts counting
         // later; it must never be responsible for clearing the previous take.
         stopElapsedTimer()
+        guard captureAccessReady else { return }
         systemMonitor.refreshTemperature()
         guard !systemMonitor.startBlocked else {
             error = .recordingFailed("设备过热，降温后可重新开录")
@@ -1822,12 +2064,8 @@ final class CameraManager {
                     let reason = failed ? "写入失败" : "提前结束"
                     self.showRecordingWarning("\(index == 0 ? "A" : "B") 路\(reason)，另一路继续录制")
                 }
-                modeBRecorder.onFinished = { [weak self] urls in
-                    self?.handleRecordingFinished(urls: urls, token: token)
-                }
-                modeBRecorder.onError = { [weak self] err, successURLs, failedURLs in
-                    self?.handleRecordingFailed(err, successURLs: successURLs,
-                                                failedURLs: failedURLs, token: token)
+                modeBRecorder.onFinished = { [weak self] result in
+                    self?.handleDualCompletion(result, token: token)
                 }
                 try modeBRecorder.start()
             case .composite:
@@ -1935,10 +2173,40 @@ final class CameraManager {
         return (asbd.pointee.mSampleRate, Int(asbd.pointee.mChannelsPerFrame))
     }
 
+    /// A usable file may still have ended before the shutter was pressed.
+    /// Normal stops do not wait for extra metadata or change the save path.
+    private func handleDualCompletion(_ result: ModeBRecorder.CompletionResult, token: Int) {
+        guard token == finalizeToken else { return }
+        guard result.needsNotice else {
+            handleRecordingFinished(urls: result.successURLs, token: token)
+            return
+        }
+        // Both outputs have already finished. Keep the shutter locked only
+        // while inspecting the finished files, including an unexpected end.
+        beginFinalizationTask()
+        isFinalizing = true
+        isRecording = false
+        stopElapsedTimer()
+        Task { @MainActor [weak self] in
+            guard self?.finalizeToken == token else { return }
+            DualMovieDurations(urls: result.urls) { [weak self] values in
+                guard let self, self.finalizeToken == token else { return }
+                let notice = result.notice(durations: values)
+                if let error = result.error {
+                    self.handleRecordingFailed(error, successURLs: result.successURLs,
+                                               failedURLs: result.failedURLs, token: token,
+                                               notice: notice)
+                } else {
+                    self.handleRecordingFinished(urls: result.successURLs, token: token, notice: notice)
+                }
+            }.read()
+        }
+    }
+
     /// 录制完成（主线程回调）：保存到相册 + 复位状态
     /// - Parameter token: 录制代际；不等于当前 finalizeToken 的迟到回调直接忽略
     ///   （防"超时兜底复位后旧回调到达"破坏新录制状态机）
-    private func handleRecordingFinished(urls: [URL], token: Int) {
+    private func handleRecordingFinished(urls: [URL], token: Int, notice: String? = nil) {
         guard token == finalizeToken else { return }
         defer { endFinalizationTask(); runNextImport() }
         disableCompositeCaptureConnections()
@@ -1958,20 +2226,22 @@ final class CameraManager {
         let locationMissing = includeLocation && location == nil
         saveFinishedVideos(urls, location: location) { [weak self] savedURLs, failedURLs in
             guard let self else { return }
+            let detail = notice.map { $0 + "。" } ?? ""
+            let prefix = (self.isRecording ? "上一段视频：" : "") + detail
             let missing = urls.count - savedURLs.count - failedURLs.count
             if missing > 0 {
                 self.reportSaveProblem(Self.recordingFailureMessage(
-                    description: "\(missing) 段录制文件已不存在，无法保存",
+                    description: detail + "\(missing) 段录制文件已不存在，无法保存",
                     savedCount: savedURLs.count, pendingCount: failedURLs.count))
             } else if failedURLs.isEmpty {
-                self.showDegradationBanner("已保存 \(savedURLs.count) 段视频到相册"
+                self.showDegradationBanner(prefix + "已保存 \(savedURLs.count) 段视频到相册"
                     + (locationMissing ? "（本段未获取到拍摄地点，未写入）" : ""))
             } else if savedURLs.isEmpty {
-                self.reportSaveProblem(
+                self.reportSaveProblem(detail +
                     "视频尚未存入相册，已保留在“待保存视频”，可重试保存或导出")
             } else {
                 self.showDegradationBanner(
-                    "已保存 \(savedURLs.count) 段；另有 \(failedURLs.count) 段保留在“待保存视频”")
+                    prefix + "已保存 \(savedURLs.count) 段；另有 \(failedURLs.count) 段保留在“待保存视频”")
             }
         }
     }
@@ -1983,7 +2253,8 @@ final class CameraManager {
     private func handleRecordingFailed(_ err: Error,
                                        successURLs: [URL] = [],
                                        failedURLs: [URL] = [],
-                                       token: Int? = nil) {
+                                       token: Int? = nil,
+                                       notice: String? = nil) {
         // 录制器回调带代际：不等于当前 finalizeToken 的迟到回调忽略；
         // runtimeError 通知等系统事件不带 token（token = nil）总是处理。
         if let token, token != finalizeToken { return }
@@ -1996,6 +2267,7 @@ final class CameraManager {
         restorePreviewAudioMeterIfSafe()
         // Retain every existing failed output for explicit export/deletion.
         let recoverableFailures = retainPendingVideos(failedURLs)
+        let reason = (notice.map { $0 + "。" } ?? "") + err.localizedDescription
         // Save playable completed portions before reporting their real outcome.
         if !successURLs.isEmpty {
             let location = includeLocation ? freshLocation() : nil
@@ -2003,7 +2275,7 @@ final class CameraManager {
             saveFinishedVideos(successURLs, location: location) { [weak self] savedURLs, savedFailed in
                 guard let self else { return }
                 let missing = successURLs.count - savedURLs.count - savedFailed.count
-                let detail = err.localizedDescription + (missing > 0 ? "；\(missing) 段文件无法找到" : "")
+                let detail = reason + (missing > 0 ? "；\(missing) 段文件无法找到" : "")
                 self.reportSaveProblem(Self.recordingFailureMessage(
                     description: detail, savedCount: savedURLs.count,
                     pendingCount: savedFailed.count + recoverableFailures.count))
@@ -2011,7 +2283,7 @@ final class CameraManager {
             return
         }
         error = .recordingFailed(Self.recordingFailureMessage(
-            description: err.localizedDescription, savedCount: 0,
+            description: reason, savedCount: 0,
             pendingCount: recoverableFailures.count))
     }
 
@@ -2054,6 +2326,7 @@ final class CameraManager {
 
     private func saveFinishedVideos(_ urls: [URL], location: CLLocation?,
                                     completion: @escaping ([URL], [URL]) -> Void) {
+        let generation = locationPolicy.generation
         let retained = retainPendingVideos(urls)
         guard !retained.isEmpty else { completion([], []); return }
         // One Photos transaction at a time across *all* takes. A large, broken
@@ -2082,7 +2355,11 @@ final class CameraManager {
                     DispatchQueue.main.async { [weak self] in self?.runNextImport() }
                 }
                 guard self.recordingStorage.canImport(url) else { finish(false); return }
-                PhotoLibrarySaver.saveVideos(at: [url], location: location) { imported, _ in
+                PhotoLibrarySaver.saveVideos(at: [url], locationProvider: { [weak self] in
+                    guard let self, let location else { return nil }
+                    self.synchronizeLocationConsent()
+                    return self.locationPolicy.permitted(location, generation: generation)
+                }) { imported, _ in
                     finish(imported.contains(url))
                 }
             }
@@ -2113,25 +2390,29 @@ final class CameraManager {
         }
     }
 
-    func retryPendingVideoSaves(only selected: URL? = nil) {
-        guard !isSavingVideos else { return }
-        guard !isRecording, !isFinalizing else {
+    var canManagePendingVideos: Bool { !isSavingVideos && !orientationLocked && !reframeCapture.suspended }
+
+    func retryPendingVideoSaves(only selected: URL? = nil, report: ((String) -> Void)? = nil) {
+        guard !isSavingVideos, !reframeCapture.suspended else { return }
+        guard !orientationLocked else {
             showDegradationBanner("请先结束录制，再重试保存待存视频")
             return
         }
         pendingVideoURLs = pendingVideoURLs.filter { FileManager.default.fileExists(atPath: $0.path) }
         let urls = Self.videosEligibleForRetry(pendingVideoURLs, alreadySaved: alreadySavedVideoURLs)
             .filter { selected == nil || selected == $0 }
-        guard !urls.isEmpty else { return }
+        guard !urls.isEmpty else { report?("没有可以重试的视频"); return }
         saveFinishedVideos(urls, location: nil) { [weak self] saved, _ in
-            self?.showDegradationBanner(saved.count == urls.count
+            let message = saved.count == urls.count
                 ? "已保存 \(saved.count) 段视频到相册"
-                : "已保存 \(saved.count) 段，另有 \(urls.count - saved.count) 段未保存。请检查空间、文件或相册权限")
+                : "已保存 \(saved.count) 段，另有 \(urls.count - saved.count) 段未保存。请检查空间、文件或相册权限"
+            self?.showDegradationBanner(message)
+            report?(message)
         }
     }
 
     func discardPendingVideo(_ url: URL) {
-        guard !savingVideoURLs.contains(url), pendingVideoURLs.contains(url) else { return }
+        guard canManagePendingVideos, pendingVideoURLs.contains(url) else { return }
         do {
             if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
             pendingVideoURLs.removeAll { $0 == url }
@@ -2150,14 +2431,41 @@ final class CameraManager {
     private func startElapsedTimer() {
         recordingElapsed = 0
         elapsedTimer?.invalidate()
+        let token = finalizeToken
+        writingProgress = RecordingProgress(token: token)
         let started = ProcessInfo.processInfo.systemUptime
-        elapsedTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
-            guard let self, self.isRecording, !self.isStarting else { return }
-            self.recordingElapsed = max(0, ProcessInfo.processInfo.systemUptime - started)
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+            guard let self, self.finalizeToken == token, self.isRecording, !self.isStarting else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            self.recordingElapsed = max(0, now - started)
+            self.pollWritingProgress(at: now, token: token)
+        }
+        elapsedTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    /// Monitoring is strictly observational. A late reading, a slow writer or a
+    /// silent microphone must never stop the session or reconfigure a connection.
+    private func pollWritingProgress(at now: TimeInterval, token: Int) {
+        guard writingProgress?.shouldPoll(at: now) == true else {
+            if recordingProgressHint != writingProgress?.hint { recordingProgressHint = writingProgress?.hint }
+            return
+        }
+        let receive: (RecordingProgress.Snapshot) -> Void = { [weak self] snapshot in
+            guard let self, self.finalizeToken == token, self.isRecording,
+                  !self.isStarting, !self.isFinalizing else { return }
+            self.writingProgress?.accept(snapshot, for: token, at: ProcessInfo.processInfo.systemUptime)
+            self.recordingProgressHint = self.writingProgress?.hint
+        }
+        switch mode {
+        case .composite: modeARecorder.readProgress(receive)
+        case .dualFiles: modeBRecorder.readProgress(receive)
         }
     }
 
     private func stopElapsedTimer() {
+        writingProgress = nil
+        recordingProgressHint = nil
         if degradationBanner == recordingWarning { degradationBanner = nil }
         recordingWarning = nil
         recordingStorage.stop()
@@ -2234,6 +2542,7 @@ final class CameraManager {
     }
 
     private func showDegradationBanner(_ text: String) {
+        guard !applyingShootingPreset else { return }
         degradationBanner = text
         // 4 秒后自动消失
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
@@ -2275,6 +2584,7 @@ final class CameraManager {
         observationTokens.append(
             NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification,
                                                    object: nil, queue: .main) { [weak self] _ in
+                guard self?.reframeCapture.suspended != true else { return }
                 self?.microphoneMeter.stop()
                 if let self, !self.isRecording && !self.isFinalizing {
                     self.audioMeterOutput?.connection(with: .audio)?.isEnabled = false
@@ -2283,7 +2593,15 @@ final class CameraManager {
         observationTokens.append(
             NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification,
                                                    object: nil, queue: .main) { [weak self] _ in
-                guard let self, self.didStart else { return }
+                guard let self else { return }
+                if self.reframeCapture.suspended {
+                    self.resumeIdlePreviewIfNeeded()
+                    return
+                }
+                if !self.captureAccessReady {
+                    self.recoverCapturePermissionsIfNeeded()
+                    return
+                }
                 self.audioMeterOutput?.connection(with: .audio)?.isEnabled = true
                 self.restorePreviewAudioMeterIfSafe()
                 self.startMicrophoneMeter()
@@ -2291,6 +2609,7 @@ final class CameraManager {
         observationTokens.append(
             NotificationCenter.default.addObserver(forName: AVCaptureSession.interruptionEndedNotification,
                                                    object: session, queue: .main) { [weak self] _ in
+                guard self?.reframeCapture.suspended != true else { return }
                 self?.restorePreviewAudioMeterIfSafe()
             })
         // 会话被中断（如来电）→ 停止并保存
@@ -2307,20 +2626,27 @@ final class CameraManager {
                 }
                 self.stopRecording()
             })
-        // 运行期错误 → 停止并提示
-        observationTokens.append(
-            NotificationCenter.default.addObserver(forName: AVCaptureSession.runtimeErrorNotification,
-                                                   object: session, queue: .main) { [weak self] note in
-                // userInfo 中的错误是 NSError（Swift 桥接 as? AVError 在部分系统下会失败），
-                // 统一按 NSError 读取，保证异常分支稳定。
-                if let self, let err = note.userInfo?["AVCaptureSessionErrorKey"] as? NSError {
-                    if self.isRecording && self.session.isRunning && !self.session.isInterrupted {
-                        self.showDegradationBanner("采集异常，仍在录制，请检查画面与声音")
-                    } else if !self.isFinalizing {
-                        self.abortActiveRecording(err)
-                    }
+    }
+
+    @ObservationIgnored private var runtimeErrorObserver: NSObjectProtocol?
+
+    /// 预设试配和回滚复用同一 AVCaptureSession。旧配置排队中的错误不能影响新预览或下一段录制。
+    private func observeRuntimeErrors(for attempt: UUID) {
+        if let runtimeErrorObserver { NotificationCenter.default.removeObserver(runtimeErrorObserver) }
+        runtimeErrorObserver = NotificationCenter.default.addObserver(
+            forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: nil
+        ) { [weak self] note in
+            guard let err = note.userInfo?[AVCaptureSessionErrorKey] as? NSError else { return }
+            DispatchQueue.main.async {
+                guard let self, self.configurationID == attempt, !self.reframeCapture.suspended,
+                      !self.isFinalizing else { return }
+                if self.session.isRunning && !self.session.isInterrupted {
+                    if self.isRecording { self.showDegradationBanner("采集异常，仍在录制，请检查画面与声音") }
+                } else {
+                    self.abortActiveRecording(err)
                 }
-            })
+            }
+        }
     }
 
     private func abortActiveRecording(_ error: Error) {
@@ -2351,8 +2677,155 @@ final class CameraManager {
             DispatchQueue.main.async { UIApplication.shared.endBackgroundTask(task) }
         }
         session.stopRunning()
+        if let runtimeErrorObserver { NotificationCenter.default.removeObserver(runtimeErrorObserver) }
         for token in observationTokens {
             NotificationCenter.default.removeObserver(token)
+        }
+    }
+}
+
+// MARK: - 命名拍摄预设
+
+extension CameraManager {
+    var shootingConfiguration: ShootingConfiguration? {
+        guard let a = lensID(for: .a), let b = lensID(for: .b) else { return nil }
+        return ShootingConfiguration(cameraAID: a, cameraBID: b,
+                                     preset: preset, layout: layout, mode: mode, hdr: dolbyVisionEnabled,
+                                     spatialAudio: spatialAudioEnabled, stabilizeA: stabilizationEnabled[0],
+                                     stabilizeB: stabilizationEnabled[1], framing: pipFraming)
+    }
+
+    private func cameras(for target: ShootingConfiguration) throws -> (CameraOption, CameraOption) {
+        guard target.isValid else { throw ShootingPresetError.invalidData }
+        guard let a = availableCameras.first(where: { $0.id == target.cameraAID }),
+              let b = availableCameras.first(where: { $0.id == target.cameraBID }) else {
+            throw ShootingPresetError.missingCamera
+        }
+        guard CameraPairProbe.shared.canUseTogether(a, b) else { throw ShootingPresetError.incompatiblePair }
+        for device in [a.device, b.device] {
+            guard CameraPairProbe.shared.supportsPreset(device, target.preset) else {
+                throw ShootingPresetError.unsupportedResolution
+            }
+            if target.hdr {
+                let size = target.preset.landscapeDimensions
+                let formats = hdrFormats(for: device, width: size.width, height: size.height, fps: target.preset.fps)
+                guard formats.contains(where: { format in
+                    target.mode == .composite
+                    || Self.isMovieHDRSubtypeEligible(CMFormatDescriptionGetMediaSubType(format.formatDescription))
+                }) else { throw ShootingPresetError.unsupportedHDR }
+            }
+        }
+        return (a, b)
+    }
+
+    private func assign(_ settings: ShootingConfiguration, cameras: (CameraOption, CameraOption)) {
+        cameraA = cameras.0
+        cameraB = cameras.1
+        preset = settings.preset
+        layout = settings.layout
+        mode = settings.mode
+        dolbyVisionEnabled = settings.hdr
+        spatialAudioEnabled = settings.spatialAudio
+        stabilizationEnabled = [settings.stabilizeA, settings.stabilizeB]
+        pipFraming = settings.framing
+    }
+
+    private func updatePresetSession(rebuild: Bool) throws {
+        if rebuild {
+            if let failure = configureSession() { throw failure }
+        } else {
+            applyStabilization()
+        }
+        guard session.isRunning, !session.isInterrupted, previewConnA != nil, previewConnB != nil,
+              activeVideoConnA != nil, activeVideoConnB != nil else { throw ShootingPresetError.sessionUnavailable }
+    }
+
+    /// 在同一次主线程调用内切换整套设置。预检失败不动原会话，实际建连失败才回滚。
+    func applyShootingPreset(_ value: ShootingPreset, countingDown: Bool) throws {
+        guard !orientationLocked, !countingDown, !applyingShootingPreset,
+              !reframeCapture.suspended else { throw ShootingPresetError.busy }
+        let target = value.configuration
+        let lenses = try cameras(for: target)
+        guard session.isRunning, !session.isInterrupted, let before = shootingConfiguration,
+              let oldA = cameraA, let oldB = cameraB else { throw ShootingPresetError.sessionUnavailable }
+        let oldControls = (focusLockState, exposureLockState, exposureBias)
+        let rebuild = target.needsSessionChange(from: before)
+        applyingShootingPreset = true
+        defer { applyingShootingPreset = false }
+        try target.apply {
+            if oldA.id != lenses.0.id { resetLensControls(for: .a) }
+            if oldB.id != lenses.1.id { resetLensControls(for: .b) }
+            assign(target, cameras: lenses)
+            try updatePresetSession(rebuild: rebuild)
+            return shootingConfiguration
+        } restore: {
+            assign(before, cameras: (oldA, oldB))
+            (focusLockState, exposureLockState, exposureBias) = oldControls
+            try updatePresetSession(rebuild: rebuild)
+            try before.checkApplied(shootingConfiguration)
+        }
+        applyingShootingPreset = false
+        persistSettings()
+        pipFraming.save()
+        var notices: [String] = []
+        if mode == .dualFiles, spatialAudioEnabled, !isSpatialAudioAvailable {
+            notices.append("当前输入不支持空间音频")
+        }
+        if (stabilizationEnabled[0] && activeVideoConnA?.isVideoStabilizationSupported != true)
+            || (stabilizationEnabled[1] && activeVideoConnB?.isVideoStabilizationSupported != true) {
+            notices.append("部分镜头不支持防抖")
+        }
+        showDegradationBanner((["已应用「\(value.name)」"] + notices).joined(separator: "，"))
+    }
+}
+
+// MARK: - 双片重构时让出空闲的采集资源
+
+extension CameraManager {
+    func beginReframeEditor(countingDown: Bool) -> Bool {
+        guard !applyingShootingPreset,
+              reframeCapture.begin(running: session.isRunning, captureBusy: orientationLocked,
+                                   saving: isSavingVideos, countdown: countingDown) else { return false }
+        configurationID = UUID() // 取消旧预览重试和排队的错误
+        microphoneMeter.stop()
+        if reframeCapture.shouldRestart {
+            editorSessionQueue.async { [session] in session.stopRunning() }
+        }
+        return true
+    }
+
+    func endReframeEditor() {
+        reframeCapture.close()
+        resumeIdlePreviewIfNeeded()
+    }
+
+    func resumeIdlePreviewIfNeeded() {
+        guard reframeCapture.requestResume(active: UIApplication.shared.applicationState == .active,
+                                           captureBusy: orientationLocked) else { return }
+        let restart = reframeCapture.shouldRestart
+        editorSessionQueue.async { [weak self, session] in
+            if restart, !session.isRunning { session.startRunning() }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.reframeCapture.finishResume(active: UIApplication.shared.applicationState == .active)
+                guard !self.reframeCapture.suspended, !self.orientationLocked else { return }
+                if !self.captureAccessReady {
+                    self.recoverCapturePermissionsIfNeeded()
+                    return
+                }
+                if self.deferredConfiguration {
+                    self.deferredConfiguration = false
+                    self.applyConfiguration()
+                    return
+                }
+                self.observeRuntimeErrors(for: self.configurationID)
+                self.applyOrientation()
+                self.restorePreviewAudioMeterIfSafe()
+                self.startMicrophoneMeter()
+                if restart && !self.session.isRunning && !self.session.isInterrupted {
+                    self.error = .configurationFailed("未能恢复双摄预览，请重新选择镜头")
+                }
+            }
         }
     }
 }
