@@ -15,16 +15,7 @@ extension XCTestCase {
             .environment(\.colorScheme, .dark)
             .frame(width: size.width, height: size.height))
         host.safeAreaRegions = []
-        let app: UIApplication? = UIApplication.shared
-        let scene = app?.connectedScenes.compactMap { $0 as? UIWindowScene }.first
-        let window: UIWindow
-        if let scene {
-            window = UIWindow(windowScene: scene)
-            window.frame = bounds
-        } else {
-            // 无应用宿主的 XCTest 进程可能没有任何 UIWindowScene。
-            window = UIWindow(frame: bounds)
-        }
+        let window = captureTestWindow(bounds: bounds)
 
         let container = UIViewController()
         window.overrideUserInterfaceStyle = .dark
@@ -87,10 +78,19 @@ extension XCTestCase {
                                     bytesPerRow: side * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: format)
             context?.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(side), height: CGFloat(side)))
         }
-        let brightness = stride(from: 0, to: samples.count, by: 4).map { index in
-            Int(samples[index]) + Int(samples[index + 1]) + Int(samples[index + 2])
+        var index: Int = 0
+        var minimum: Int = 765
+        var maximum: Int = 0
+        while index < samples.count {
+            let red: Int = Int(samples[index])
+            let green: Int = Int(samples[index + 1])
+            let blue: Int = Int(samples[index + 2])
+            let brightness: Int = red + green + blue
+            minimum = min(minimum, brightness)
+            maximum = max(maximum, brightness)
+            index += 4
         }
-        return (brightness.max() ?? 0) - (brightness.min() ?? 0) > 120
+        return maximum - minimum > 120
     }
 }
 

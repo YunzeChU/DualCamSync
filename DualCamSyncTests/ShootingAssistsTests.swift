@@ -2,6 +2,22 @@ import XCTest
 import UIKit
 @testable import DualCamSync
 
+extension XCTestCase {
+    /// 有宿主时优先使用前台场景。无宿主的 XCTest 进程没有可传入的 UIWindowScene，
+    /// 仍需真实 UIWindow 让触摸观察器和 SwiftUI 宿主完成挂载。
+    @MainActor
+    func captureTestWindow(bounds: CGRect) -> UIWindow {
+        let application: UIApplication? = UIApplication.shared
+        let scenes = application?.connectedScenes.compactMap { $0 as? UIWindowScene } ?? []
+        if let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first {
+            let window = UIWindow(windowScene: scene)
+            window.frame = bounds
+            return window
+        }
+        return UIWindow(frame: bounds)
+    }
+}
+
 final class ShootingAssistsTests: XCTestCase {
     func testShutterCannotFireWhenSecondFingerTouchesBlackBarOrSettingsThenLiftsFirst() {
         let history = ShutterContactHistory()
@@ -27,7 +43,7 @@ final class ShootingAssistsTests: XCTestCase {
         let anchor = CaptureContactObserver.Anchor()
         let history = ShutterContactHistory()
         anchor.history = history
-        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 375, height: 667))
+        let window = captureTestWindow(bounds: CGRect(x: 0, y: 0, width: 375, height: 667))
         let originallyMultiTouch = window.isMultipleTouchEnabled
         window.addSubview(anchor)
         XCTAssertTrue(anchor.observer.view === window)

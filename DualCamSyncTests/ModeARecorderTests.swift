@@ -181,13 +181,13 @@ final class ModeARecorderTests: XCTestCase {
     func testOverloadedVideoHandoffRetainsNewestValueAndReleasesOldBuffer() {
         var handoff = ModeARecorder.LatestVideoValue<NSObject>()
         var first: NSObject? = NSObject()
-        weak var oldBuffer = first
+        let oldBuffer = { [weak first] in first }
         handoff.offer(first!)
         first = nil
-        XCTAssertNotNil(oldBuffer)
+        XCTAssertNotNil(oldBuffer())
         let newest = NSObject()
         for _ in 0..<1_000 { handoff.offer(newest) }
-        XCTAssertNil(oldBuffer, "Overload must not retain a growing queue of camera buffers")
+        XCTAssertNil(oldBuffer(), "Overload must not retain a growing queue of camera buffers")
         XCTAssertTrue(handoff.value === newest)
         XCTAssertEqual(handoff.replacements, 1_000)
     }
