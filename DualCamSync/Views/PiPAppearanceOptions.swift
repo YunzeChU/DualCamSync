@@ -8,7 +8,7 @@ extension PiPAppearance.Tint {
 }
 
 struct PiPAppearanceOptions: View {
-    let canvas: CGSize
+    let controls: CaptureControlLayout
     let onReset: () -> Void
     @Environment(CameraManager.self) private var camera
     private var style: PiPAppearance { camera.pipFraming.composition.appearance }
@@ -17,7 +17,7 @@ struct PiPAppearanceOptions: View {
         Binding(get: { style[keyPath: path] }, set: { value in
             var framing = camera.pipFraming
             framing.composition.appearance[keyPath: path] = value
-            camera.setPiPFraming(framing, in: canvas, persist: true)
+            camera.setPiPFraming(controls.settled(framing), in: controls.canvas.size, persist: true)
         })
     }
 

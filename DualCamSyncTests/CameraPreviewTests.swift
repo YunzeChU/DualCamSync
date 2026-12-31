@@ -1,4 +1,5 @@
 #if DEBUG && targetEnvironment(simulator)
+import AVFoundation
 import SwiftUI
 import UIKit
 import XCTest
@@ -75,6 +76,7 @@ extension XCTestCase {
         add(attachment)
     }
 
+    @MainActor
     private func hasVisibleContrast(_ image: UIImage) -> Bool {
         guard let image = image.cgImage else { return false }
         let side = 64
@@ -83,7 +85,7 @@ extension XCTestCase {
             let format = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
             let context = CGContext(data: buffer.baseAddress, width: side, height: side, bitsPerComponent: 8,
                                     bytesPerRow: side * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: format)
-            context?.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+            context?.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(side), height: CGFloat(side)))
         }
         let brightness = stride(from: 0, to: samples.count, by: 4).map { index in
             Int(samples[index]) + Int(samples[index + 1]) + Int(samples[index + 2])
@@ -112,6 +114,31 @@ final class CameraPreviewTests: XCTestCase {
     func testCompactScreens() async throws {
         try await capture("SmallLargeText", small: true, panel: .function, type: .accessibility1)
         try await capture("SmallLandscape", landscape: true, small: true, panel: .settings)
+    }
+
+    @MainActor
+    func testShutterClearance() async throws {
+        let size = CGSize(width: 375, height: 667)
+        let controls = CaptureControlLayout(size: size)
+        let camera = CameraManager(previewOnly: true)
+        camera.configureLensPreviewForTesting()
+        var overlap = PiPFraming()
+        overlap.composition.appearance.form = .circle
+        overlap.composition.widthFraction = PiPComposition.minimumWidthFraction
+        overlap.composition.center = CGPoint(x: 0.5, y: (579 - controls.canvas.minY) / controls.canvas.height)
+        camera.setPiPFraming(overlap, in: controls.canvas.size)
+        camera.isRecording = true
+        camera.recordingElapsed = 12
+        let ui = CameraUIState(assists: ShootingAssists(defaults: nil))
+        let screen = CameraView(previewing: camera, ui: ui, insets: .zero) { slot in
+            AnyView(SyntheticLandscape(slot: slot))
+        }
+        try await attachDCSPreview(screen, named: "ShutterClearance", size: size)
+        XCTAssertNotEqual(camera.pipFraming, overlap)
+        XCTAssertEqual(camera.pipFraming, controls.settled(overlap))
+        XCTAssertGreaterThan(controls.shutter.y - controls.center(of: camera.pipFraming).y, 64)
+        XCTAssertTrue(camera.isRecording)
+        XCTAssertFalse(camera.session.isRunning)
     }
 
     private enum Panel { case function, settings }

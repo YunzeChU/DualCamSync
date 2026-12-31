@@ -11,7 +11,7 @@ struct PiPInteractionSurface: UIViewRepresentable {
     var input: MeteringInput
     var onTap: () -> Void
     var onChange: (PiPFraming) -> Void
-    var onCommit: () -> Void
+    var onCommit: (PiPFraming) -> Void
 
     func makeUIView(context: Context) -> TouchView {
         let view = TouchView()
@@ -21,7 +21,7 @@ struct PiPInteractionSurface: UIViewRepresentable {
 
     func updateUIView(_ view: TouchView, context: Context) {
         if !enabled || view.canvas != canvas {
-            view.cancelInteraction()
+            view.cancelInteraction(duringUpdate: true)
         }
         view.canvas = canvas
         view.framing = framing
@@ -39,7 +39,7 @@ struct PiPInteractionSurface: UIViewRepresentable {
         private var token: UUID?
         var onTap: () -> Void = {}
         var onChange: (PiPFraming) -> Void = { _ in }
-        var onCommit: () -> Void = {}
+        var onCommit: (PiPFraming) -> Void = { _ in }
         private var anchor = PiPFraming()
         private var points: [ObjectIdentifier: CGPoint] = [:]
         private var firstPoint: CGPoint?
@@ -100,7 +100,7 @@ struct PiPInteractionSurface: UIViewRepresentable {
             }
             reset()
             if isTap { onTap() }
-            else if finished != .pending { onCommit() }
+            else if finished != .pending { onCommit(framing) }
         }
 
         override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -109,10 +109,15 @@ struct PiPInteractionSurface: UIViewRepresentable {
             if points.isEmpty { cancelInteraction() }
         }
 
-        func cancelInteraction() {
-            // Keep the last visible frame when stopping mid-gesture. onCommit
-            // only persists preferences and never edits SwiftUI state.
-            if ownership.operation != .pending { onCommit() }
+        func cancelInteraction(duringUpdate: Bool = false) {
+            if ownership.operation != .pending {
+                // 方向变化和面板展开可能正在执行 SwiftUI 更新，先退出本次布局再收尾。
+                if duringUpdate {
+                    DispatchQueue.main.async { [onCommit, framing] in onCommit(framing) }
+                } else {
+                    onCommit(framing)
+                }
+            }
             reset()
         }
 

@@ -76,7 +76,7 @@ private struct ThirdsGrid: Shape {
 
 /// 独立观察重力，仅让水平仪重绘。传感器回调不接触录制会话、预览层或合成器。
 @Observable
-private final class PreviewLevelSensor {
+final class PreviewLevelSensor {
     @ObservationIgnored private var source: CMMotionManager?
     private(set) var gravity: CMAcceleration?
     private(set) var unavailable = false

@@ -16,9 +16,10 @@ final class CameraUIState {
     var showingPendingRecordings = false
     var showingReframe = false
     let meteringInput = MeteringInput()
+    let shutterContacts = ShutterContactHistory()
     let assists: ShootingAssists
     var countdown = ShutterCountdown()
-    var canvasSize = CGSize.zero
+    @ObservationIgnored var controls: CaptureControlLayout?
     var compactOverride: Bool?
 
     init(assists: ShootingAssists = ShootingAssists()) { self.assists = assists }
@@ -83,14 +84,15 @@ struct CameraView: View {
     var body: some View {
         let request = ui.countdown.requestID
         GeometryReader { geo in
-            let isLandscape = geo.size.width > geo.size.height
-            let canvas = previewCanvas(in: geo.size, isLandscape: isLandscape)
-            let layout = CapturePanelLayout(size: geo.size, insets: windowInsets, recording: camera.isRecording)
+            let insets = windowInsets
+            let controls = CaptureControlLayout(size: geo.size, bottomInset: insets.bottom, rightInset: insets.right)
+            let canvas = controls.canvas
+            let layout = CapturePanelLayout(size: geo.size, insets: insets, recording: camera.isRecording)
             ZStack {
                 Color.black.ignoresSafeArea()
 
                 // 底层：双摄预览（稳定结构，旋转不重建容器）
-                previewArea(geo: geo, isLandscape: isLandscape)
+                previewArea(controls: controls)
                     .allowsHitTesting(!presentingPanel && !simulated)
                     .accessibilityHidden(presentingPanel || !camera.captureAccessReady)
                 if !compact && camera.captureAccessReady && !presentingPanel && !ui.showingReframe {
@@ -105,7 +107,7 @@ struct CameraView: View {
                 }
 
                 // 上层：三键控制层（竖屏底部横排 / 横屏右侧竖排）
-                controlOverlay(isLandscape: isLandscape)
+                controlOverlay(controls)
                     .zIndex(11)
 
                 // 录制中红色计时（顶部居中）
@@ -113,9 +115,9 @@ struct CameraView: View {
 
                 if !presentingPanel {
                     if let issue = camera.missingPermissionSummary, !camera.isRecording {
-                        permissionNotice(issue, isLandscape: isLandscape)
+                        permissionNotice(issue, isLandscape: controls.landscape)
                     } else if camera.captureAccessReady || camera.isRecording {
-                        cameraStatus(isLandscape: isLandscape)
+                        cameraStatus(controls: controls, height: geo.size.height)
                     }
                 }
 
@@ -133,9 +135,9 @@ struct CameraView: View {
                         .zIndex(9)
                     Group {
                         if ui.showingFunction {
-                            FunctionPanel(canvas: canvas.size, countingDown: ui.countdown.active,
+                            FunctionPanel(controls: controls, countingDown: ui.countdown.active,
                                           onReframe: presentReframe, onDismiss: dismissAllPanels) {
-                                camera.setPiPFraming(PiPFraming(), in: canvas.size, persist: true)
+                                camera.setPiPFraming(controls.settled(PiPFraming()), in: canvas.size, persist: true)
                                 dismissAllPanels()
                             }
                         } else {
@@ -148,7 +150,13 @@ struct CameraView: View {
                 }
             }
             .allowsHitTesting(!camera.reframeCapture.suspended && !simulated)
-            .onChange(of: canvas.size, initial: true) { _, size in ui.canvasSize = size }
+            .onChange(of: controls, initial: true) { _, placement in
+                ui.controls = placement
+                settlePiP(in: placement)
+            }
+            .onChange(of: camera.canEditPiP) { _, editable in
+                if editable { settlePiP(in: controls) }
+            }
             .animation(.spring(response: 0.38, dampingFraction: 0.85), value: ui.showingFunction)
             .animation(.spring(response: 0.38, dampingFraction: 0.85), value: ui.showingSettings)
             .animation(.snappy, value: camera.degradationBanner)
@@ -160,6 +168,11 @@ struct CameraView: View {
             if !simulated {
                 OrientationLockView(appDelegate: appDelegate,
                     lockedOrientation: camera.orientationLocked ? camera.interfaceOrientation : nil)
+                if !ui.showingReframe && !ui.showingPendingRecordings {
+                    CaptureContactObserver(history: ui.shutterContacts)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
             }
         }
         .onAppear {
@@ -211,6 +224,7 @@ struct CameraView: View {
                 camera.systemMonitor.refreshTemperature()
                 syncOrientation()
             } else {
+                ui.shutterContacts.invalidate()
                 ui.countdown.cancel()
             }
         }
@@ -285,8 +299,9 @@ struct CameraView: View {
     /// 画中画小窗使用归一化构图：轻点交换、单指拖动位置、双指缩放尺寸；
     /// 构图限制在画布内，合成录制期间也能调整。
     @ViewBuilder
-    private func previewArea(geo: GeometryProxy, isLandscape: Bool) -> some View {
-        let canvas = previewCanvas(in: geo.size, isLandscape: isLandscape)
+    private func previewArea(controls: CaptureControlLayout) -> some View {
+        let canvas = controls.canvas
+        let isLandscape = controls.landscape
         ZStack {
             Color.black
             ZStack {
@@ -327,9 +342,13 @@ struct CameraView: View {
                         canvas: canvas.size,
                         framing: framing,
                         input: ui.meteringInput,
-                        onTap: { swapPiPSlots(in: canvas.size) },
+                        onTap: { swapPiPSlots(in: controls) },
                         onChange: { camera.setPiPFraming($0, in: canvas.size) },
-                        onCommit: { camera.pipFraming.save() })
+                        onCommit: { framing in
+                            // 旋转、切换布局或新手势后，过期的结束回调不能覆盖新位置。
+                            guard camera.pipFraming == framing else { return }
+                            settlePiP(in: ui.controls ?? controls, persist: true)
+                        })
                 }
                 .frame(width: rect.width, height: rect.height)
                 .clipShape(shape)
@@ -349,9 +368,11 @@ struct CameraView: View {
                     ? "轻点交换主副画面，拖动移动小窗，双指缩放"
                     : "录制启动或收尾期间暂不可调整")
                 .accessibilityAddTraits(.isButton)
+                .accessibilityAction { swapPiPSlots(in: controls) }
                 .accessibilityAction(named: "交换主副画面") {
-                    swapPiPSlots(in: canvas.size)
+                    swapPiPSlots(in: controls)
                 }
+                .disabled(!camera.canEditPiP)
             } else {
                 // 分屏：B 占右/下半
                 previewSlot(.b)
@@ -369,26 +390,23 @@ struct CameraView: View {
         // "从倾斜回正"（不经过 faceUp）时该通知不触发，画面角度停在旧值
         // （用户实测：向左倾 → 画面顺时针差 90°；向右倾 → 逆时针差 90°；
         //  放平才恢复正常）。geo.size 变化必然伴随界面旋转，此处兜底。
-        .onChange(of: geo.size) { _, _ in
+        .onChange(of: canvas.size) { _, _ in
             syncOrientation()
         }
     }
 
-    /// 视频画布始终按录制方向 aspect-fit 于全屏，余下区域保持黑底；控件仍
-    /// 在完整屏幕布局。PiP 归一化构图只相对这块画布计算，杜绝高屏裁切偏差。
-    private func previewCanvas(in available: CGSize, isLandscape: Bool) -> CGRect {
-        let aspect = isLandscape ? 16.0 / 9.0 : 9.0 / 16.0
-        let width = min(available.width, available.height * aspect)
-        let height = width / aspect
-        return CGRect(x: (available.width - width) / 2, y: (available.height - height) / 2,
-                      width: width, height: height)
+    /// 安全位置写回同一个构图，合成录制沿用已有时间线，绝不单独偏移预览。
+    private func settlePiP(in controls: CaptureControlLayout, persist: Bool = false) {
+        guard camera.canEditPiP else { return }
+        camera.setPiPFraming(controls.settled(camera.pipFraming), in: controls.canvas.size,
+                             persist: persist && !simulated)
     }
 
-    private func swapPiPSlots(in canvas: CGSize) {
+    private func swapPiPSlots(in controls: CaptureControlLayout) {
         guard camera.canEditPiP else { return }
         var framing = camera.pipFraming
         framing.primarySlot = framing.primarySlot == .a ? .b : .a
-        camera.setPiPFraming(framing, in: canvas, persist: true)
+        camera.setPiPFraming(controls.settled(framing), in: controls.canvas.size, persist: !simulated)
     }
 
     /// 单路预览：纯显示容器（不拦截触摸、无镜头角标）
@@ -437,27 +455,11 @@ struct CameraView: View {
 
     // MARK: - 三键控制层
 
-    @ViewBuilder
-    private func controlOverlay(isLandscape: Bool) -> some View {
-        if isLandscape {
-            VStack(spacing: 12) {
-                sideButton(settings: false)
-                Spacer()
-                shutter
-                Spacer()
-                sideButton(settings: true)
-            }
-            .padding(.trailing, CapturePanelLayout.sideBarInset(windowInsets))
-            .padding(.vertical, max(28, windowInsets.bottom + 4))
-            .frame(maxWidth: .infinity, alignment: .trailing)
-        } else {
-            HStack(spacing: 40) {
-                sideButton(settings: false)
-                shutter
-                sideButton(settings: true)
-            }
-            .padding(.bottom, CapturePanelLayout.bottomBarInset(windowInsets))
-            .frame(maxHeight: .infinity, alignment: .bottom)
+    private func controlOverlay(_ controls: CaptureControlLayout) -> some View {
+        ZStack {
+            sideButton(settings: false).position(controls.function)
+            shutter.position(controls.shutter)
+            sideButton(settings: true).position(controls.settings)
         }
     }
 
@@ -480,7 +482,8 @@ struct CameraView: View {
     private var shutter: some View {
         let pending = ui.countdown.requestID
         let recording = camera.isRecording
-        return ShutterButton(input: ui.meteringInput, isRecording: recording, isFinalizing: camera.isFinalizing,
+        return ShutterButton(input: ui.meteringInput, history: ui.shutterContacts,
+                             isRecording: recording, isFinalizing: camera.isFinalizing,
                              isStarting: camera.isStarting, canStart: camera.captureAccessReady,
                              delay: ui.assists.delay, countingDown: pending != nil) {
             // 手指落在“取消”时，即使松开瞬间倒计时已结束也不能误触停录。
@@ -533,7 +536,7 @@ struct CameraView: View {
         guard camera.captureAccessReady, !camera.orientationLocked, !ui.showingPendingRecordings, !camera.reframeCapture.suspended,
               UIApplication.shared.applicationState == .active else { return }
         syncOrientation()
-        camera.setPiPFraming(camera.pipFraming, in: ui.canvasSize)
+        if let controls = ui.controls { settlePiP(in: controls) }
         // 到点后仍由统一入口核验实际会话、HDR 格式、温度和可用空间。
         camera.startRecording()
     }
@@ -615,9 +618,14 @@ struct CameraView: View {
     }
 
     @ViewBuilder
-    private func cameraStatus(isLandscape: Bool) -> some View {
+    private func cameraStatus(controls: CaptureControlLayout, height: CGFloat) -> some View {
+        let isLandscape = controls.landscape
         let left = camera.pipFraming.composition.center.x > 0.5
         let inset = windowInsets
+        let bottom = isLandscape ? max(inset.bottom, 24) : CapturePanelLayout.bottomBarInset(inset) + 90
+        let centerY = controls.center(of: camera.pipFraming).y
+        let liftStatus = camera.layout == .pictureInPicture &&
+            centerY > height - bottom - 96 && centerY < height - bottom + 28
         MicrophoneMeterView(meter: camera.microphoneMeter, compact: compact,
                             allowSettings: !camera.orientationLocked && !ui.countdown.active)
                 .frame(maxWidth: .infinity, maxHeight: .infinity,
@@ -642,10 +650,11 @@ struct CameraView: View {
             }
         }
         .allowsHitTesting(false)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: liftStatus ? .topLeading : .bottomLeading)
         .padding(.leading, max(16, inset.left + 8))
         .padding(.trailing, isLandscape ? max(18, inset.right) + 88 : 16)
-        .padding(.bottom, isLandscape ? max(inset.bottom, 24) : CapturePanelLayout.bottomBarInset(inset) + 90)
+        .padding(.top, liftStatus ? max(114, inset.top + 108) : 0)
+        .padding(.bottom, liftStatus ? 0 : bottom)
         .zIndex(7)
     }
 

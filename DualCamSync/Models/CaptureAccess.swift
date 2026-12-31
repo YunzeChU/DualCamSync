@@ -4,9 +4,11 @@ import AVFoundation
 /// 设置返回后只查询授权状态，不重弹授权框。
 struct CaptureAccess {
     enum Phase { case idle, requesting, waiting, ready, unsupported }
+    enum Change { case unchanged, initialize, revoked, restore }
     private(set) var phase = Phase.idle
     private(set) var camera = AVAuthorizationStatus.notDetermined
     private(set) var microphone = AVAuthorizationStatus.notDetermined
+    private var initialized = false
 
     var restricted: Bool { camera == .restricted || microphone == .restricted }
 
@@ -31,13 +33,19 @@ struct CaptureAccess {
         if phase == .requesting { phase = .waiting }
     }
 
-    mutating func authorize(camera: AVAuthorizationStatus, microphone: AVAuthorizationStatus,
-                            active: Bool, busy: Bool) -> Bool {
-        guard phase == .waiting else { return false }
+    mutating func refresh(camera: AVAuthorizationStatus, microphone: AVAuthorizationStatus,
+                          active: Bool, busy: Bool) -> Change {
+        guard active, !busy, phase == .waiting || phase == .ready else { return .unchanged }
+        let ready = phase == .ready
+        if ready, camera == .authorized, microphone == .authorized { return .unchanged }
         self.camera = camera
         self.microphone = microphone
-        guard active, !busy, camera == .authorized, microphone == .authorized else { return false }
+        guard camera == .authorized, microphone == .authorized else {
+            phase = .waiting
+            return ready ? .revoked : .unchanged
+        }
         phase = .ready
-        return true
+        defer { initialized = true }
+        return initialized ? .restore : .initialize
     }
 }

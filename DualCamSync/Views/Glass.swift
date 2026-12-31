@@ -17,8 +17,8 @@ struct CapturePanelLayout {
     let landscape: Bool
     let shadeStart: CGFloat
 
-    static func bottomBarInset(_ insets: UIEdgeInsets) -> CGFloat { max(46, insets.bottom + 12) }
-    static func sideBarInset(_ insets: UIEdgeInsets) -> CGFloat { max(18, insets.right) }
+    static func bottomBarInset(_ insets: UIEdgeInsets) -> CGFloat { CaptureControlLayout.bottomOffset(insets.bottom) }
+    static func sideBarInset(_ insets: UIEdgeInsets) -> CGFloat { CaptureControlLayout.sideOffset(insets.right) }
 
     init(size: CGSize, insets: UIEdgeInsets, recording: Bool) {
         landscape = size.width > size.height

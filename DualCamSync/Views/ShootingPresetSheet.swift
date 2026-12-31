@@ -3,6 +3,7 @@ import SwiftUI
 struct ShootingPresetSheet: View {
     let camera: CameraManager
     let countingDown: Bool
+    let controls: CaptureControlLayout?
     let onApplied: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var store: ShootingPresetStore
@@ -11,10 +12,12 @@ struct ShootingPresetSheet: View {
     @State private var deleting: ShootingPreset?
     @State private var issue: String?
 
-    init(camera: CameraManager, countingDown: Bool, store: ShootingPresetStore = ShootingPresetStore(),
+    init(camera: CameraManager, countingDown: Bool, controls: CaptureControlLayout? = nil,
+         store: ShootingPresetStore = ShootingPresetStore(),
          onApplied: @escaping () -> Void) {
         self.camera = camera
         self.countingDown = countingDown
+        self.controls = controls
         self.onApplied = onApplied
         _store = State(initialValue: store)
     }
@@ -90,10 +93,12 @@ struct ShootingPresetSheet: View {
     }
 
     private func presetRow(_ item: ShootingPreset) -> some View {
-        HStack {
+        let effective = controls?.adapted(item) ?? item
+        let current = effective.configuration == camera.shootingConfiguration
+        return HStack {
             Button {
                 do {
-                    try camera.applyShootingPreset(item, countingDown: countingDown)
+                    try camera.applyShootingPreset(effective, countingDown: countingDown)
                     onApplied()
                     dismiss()
                 } catch { issue = error.localizedDescription }
@@ -101,12 +106,16 @@ struct ShootingPresetSheet: View {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 6) {
                         Text(item.name).font(.headline).lineLimit(2)
-                        if item.configuration == camera.shootingConfiguration {
+                        if current {
                             Label("当前", systemImage: "checkmark.circle.fill")
                                 .font(.caption.weight(.medium)).foregroundStyle(.yellow).fixedSize()
                         }
                     }
                     description(item.configuration)
+                    if effective != item {
+                        Text(current ? "小窗已适配当前取景区" : "应用时将微调小窗位置")
+                            .font(.caption).foregroundStyle(.yellow)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())

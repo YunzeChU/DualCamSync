@@ -176,7 +176,7 @@ final class CameraManager {
         captureAccess = CaptureAccess()
         _ = captureAccess.begin(supported: true)
         captureAccess.requestFinished()
-        _ = captureAccess.authorize(camera: .authorized, microphone: .authorized, active: true, busy: false)
+        _ = captureAccess.refresh(camera: .authorized, microphone: .authorized, active: true, busy: false)
         presetAvailability = Dictionary(uniqueKeysWithValues: ResolutionPreset.allCases.map { ($0, true) })
         isDolbyVisionAvailable = true
         dolbyVisionEnabled = true
@@ -193,7 +193,12 @@ final class CameraManager {
         captureAccess = CaptureAccess()
         _ = captureAccess.begin(supported: true)
         captureAccess.requestFinished()
-        _ = captureAccess.authorize(camera: .denied, microphone: .denied, active: true, busy: false)
+        _ = captureAccess.refresh(camera: .denied, microphone: .denied, active: true, busy: false)
+    }
+
+    func simulateCaptureAccess(camera: AVAuthorizationStatus, microphone: AVAuthorizationStatus) {
+        guard isLensPreviewForTesting else { return }
+        refreshCaptureAccess(camera: camera, microphone: microphone, active: true)
     }
     #endif
     var preset: ResolutionPreset = .uhd30
@@ -446,11 +451,35 @@ final class CameraManager {
         #if DEBUG && targetEnvironment(simulator)
         guard !isLensPreviewForTesting else { return }
         #endif
-        guard captureAccess.phase == .waiting,
-              captureAccess.authorize(camera: AVCaptureDevice.authorizationStatus(for: .video),
-                                      microphone: AVCaptureDevice.authorizationStatus(for: .audio),
-                                      active: UIApplication.shared.applicationState == .active,
-                                      busy: orientationLocked || reframeCapture.suspended) else { return }
+        guard !orientationLocked, !reframeCapture.suspended, !applyingShootingPreset,
+              captureAccess.phase == .waiting || captureAccessReady else { return }
+        refreshCaptureAccess(camera: AVCaptureDevice.authorizationStatus(for: .video),
+                             microphone: AVCaptureDevice.authorizationStatus(for: .audio),
+                             active: UIApplication.shared.applicationState == .active)
+    }
+
+    private func refreshCaptureAccess(camera: AVAuthorizationStatus, microphone: AVAuthorizationStatus,
+                                      active: Bool) {
+        let busy = orientationLocked || reframeCapture.suspended || applyingShootingPreset
+        let change = captureAccess.refresh(camera: camera, microphone: microphone, active: active, busy: busy)
+        #if DEBUG && targetEnvironment(simulator)
+        guard !isLensPreviewForTesting else { return }
+        #endif
+        switch change {
+        case .unchanged: return
+        case .revoked:
+            // 只暂停空闲预览。撤销排队中的重试，不清空镜头、构图或待保存原片。
+            configurationID = UUID()
+            deferredConfiguration = false
+            microphoneMeter.stop()
+            if session.isRunning { session.stopRunning() }
+            return
+        case .restore:
+            // 本进程内已初始化过，保留当前设置，不重新读取默认值或重复注册监控。
+            applyConfiguration()
+            return
+        case .initialize: break
+        }
         discoverCameras()
         // 恢复上次设置（镜头按 uniqueID 从可用列表找回；找不到保持 nil，
         // 由 pickDefaultCameras 兜底）。标量档位等由 applyConfiguration
@@ -1099,13 +1128,25 @@ final class CameraManager {
         }
     }
 
-    /// Restore preview metering only after the writer has released this take.
-    /// During stop-boundary collection/finalization the recorder owns closure.
-    private func restorePreviewAudioMeterIfSafe() {
-        guard mode == .composite, !isRecording, !isFinalizing,
-              session.isRunning, !session.isInterrupted,
-              UIApplication.shared.applicationState == .active else { return }
-        audioDataOutput?.connection(with: .audio)?.isEnabled = true
+    /// nil leaves the connection entirely under recorder ownership, including
+    /// the startup and stop-boundary windows. The UI can still sample meters.
+    func previewMeterConnectionTarget(state: UIApplication.State, running: Bool,
+                                       interrupted: Bool) -> Bool? {
+        guard mayReconfigure, running, !interrupted else { return nil }
+        if state == .active { return true }
+        // Only the dedicated dual-file tap can be switched off in background.
+        // The composite connection also supplies audio samples to the writer.
+        if state == .background && mode == .dualFiles { return false }
+        return nil
+    }
+
+    private func syncPreviewAudioMeterIfSafe() {
+        guard let enabled = previewMeterConnectionTarget(state: UIApplication.shared.applicationState,
+                                                         running: session.isRunning,
+                                                         interrupted: session.isInterrupted) else { return }
+        let output = mode == .dualFiles ? audioMeterOutput : audioDataOutput
+        guard let connection = output?.connection(with: .audio), connection.isEnabled != enabled else { return }
+        connection.isEnabled = enabled
     }
 
     // MARK: - 模式B：双独立文件（MovieFileOutput）
@@ -1725,11 +1766,10 @@ final class CameraManager {
     }
 
     func setSpatialAudio(_ enabled: Bool) {
-        guard mayReconfigure, spatialAudioEnabled != enabled else { return }
+        guard mayReconfigure, mode == .dualFiles, spatialAudioEnabled != enabled else { return }
         spatialAudioEnabled = enabled
-        // Disabling the saved preference while using the composite recorder
-        // must not tear down the current stereo session.
-        if mode == .dualFiles && (enabled || spatialAudioActive) { applyConfiguration() }
+        // Clearing an inactive preference needs no session rebuild.
+        if enabled || spatialAudioActive { applyConfiguration() }
         persistSettings()
     }
 
@@ -2016,7 +2056,7 @@ final class CameraManager {
 
     /// 开始录制：按当前布局/方向/规格启动对应录制器
     func startRecording() {
-        guard !reframeCapture.suspended else { return }
+        guard !reframeCapture.suspended, !isStarting, !applyingShootingPreset else { return }
         guard !isRecording, !isFinalizing else {
             if isFinalizing {
                 // 上一段还在收尾（约 1 秒）：明确提示，避免"点了没反应"
@@ -2028,6 +2068,9 @@ final class CameraManager {
         // first video/audio samples. Its writer-start callback starts counting
         // later; it must never be responsible for clearing the previous take.
         stopElapsedTimer()
+        guard captureAccessReady, UIApplication.shared.applicationState == .active else { return }
+        // 倒计时结束、按下快门或从系统设置回来时，权限可能和上一次显示时不同。
+        recoverCapturePermissionsIfNeeded()
         guard captureAccessReady else { return }
         systemMonitor.refreshTemperature()
         guard !systemMonitor.startBlocked else {
@@ -2115,7 +2158,7 @@ final class CameraManager {
         } catch {
             stopElapsedTimer()
             disableCompositeCaptureConnections()
-            restorePreviewAudioMeterIfSafe()
+            syncPreviewAudioMeterIfSafe()
             self.error = (error as? CameraError) ?? .recordingFailed(error.localizedDescription)
         }
     }
@@ -2214,7 +2257,7 @@ final class CameraManager {
         isRecording = false
         isStarting = false
         isFinalizing = false
-        restorePreviewAudioMeterIfSafe()
+        syncPreviewAudioMeterIfSafe()
         guard !urls.isEmpty else {
             showDegradationBanner("录制时间过短，未生成可保存的视频，请稍候画面开始录制后再停止")
             return
@@ -2264,7 +2307,7 @@ final class CameraManager {
         isRecording = false
         isStarting = false
         isFinalizing = false
-        restorePreviewAudioMeterIfSafe()
+        syncPreviewAudioMeterIfSafe()
         // Retain every existing failed output for explicit export/deletion.
         let recoverableFailures = retainPendingVideos(failedURLs)
         let reason = (notice.map { $0 + "。" } ?? "") + err.localizedDescription
@@ -2586,9 +2629,7 @@ final class CameraManager {
                                                    object: nil, queue: .main) { [weak self] _ in
                 guard self?.reframeCapture.suspended != true else { return }
                 self?.microphoneMeter.stop()
-                if let self, !self.isRecording && !self.isFinalizing {
-                    self.audioMeterOutput?.connection(with: .audio)?.isEnabled = false
-                }
+                self?.syncPreviewAudioMeterIfSafe()
             })
         observationTokens.append(
             NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification,
@@ -2598,19 +2639,24 @@ final class CameraManager {
                     self.resumeIdlePreviewIfNeeded()
                     return
                 }
-                if !self.captureAccessReady {
-                    self.recoverCapturePermissionsIfNeeded()
-                    return
-                }
-                self.audioMeterOutput?.connection(with: .audio)?.isEnabled = true
-                self.restorePreviewAudioMeterIfSafe()
+                let previouslyReady = self.captureAccessReady
+                self.recoverCapturePermissionsIfNeeded()
+                guard previouslyReady && self.captureAccessReady else { return }
+                self.syncPreviewAudioMeterIfSafe()
                 self.startMicrophoneMeter()
             })
         observationTokens.append(
             NotificationCenter.default.addObserver(forName: AVCaptureSession.interruptionEndedNotification,
                                                    object: session, queue: .main) { [weak self] _ in
                 guard self?.reframeCapture.suspended != true else { return }
-                self?.restorePreviewAudioMeterIfSafe()
+                self?.syncPreviewAudioMeterIfSafe()
+            })
+        // Returning to the foreground can precede the session's restart.
+        // Defer the read until AVFoundation has finished posting its event.
+        observationTokens.append(
+            NotificationCenter.default.addObserver(forName: AVCaptureSession.didStartRunningNotification,
+                                                   object: session, queue: nil) { [weak self] _ in
+                DispatchQueue.main.async { [weak self] in self?.syncPreviewAudioMeterIfSafe() }
             })
         // 会话被中断（如来电）→ 停止并保存
         observationTokens.append(
@@ -2802,17 +2848,20 @@ extension CameraManager {
     func resumeIdlePreviewIfNeeded() {
         guard reframeCapture.requestResume(active: UIApplication.shared.applicationState == .active,
                                            captureBusy: orientationLocked) else { return }
-        let restart = reframeCapture.shouldRestart
+        let restart = reframeCapture.shouldRestart && captureAccessReady
         editorSessionQueue.async { [weak self, session] in
-            if restart, !session.isRunning { session.startRunning() }
+            if restart, !session.isRunning,
+               AVCaptureDevice.authorizationStatus(for: .video) == .authorized,
+               AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
+                session.startRunning()
+            }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.reframeCapture.finishResume(active: UIApplication.shared.applicationState == .active)
                 guard !self.reframeCapture.suspended, !self.orientationLocked else { return }
-                if !self.captureAccessReady {
-                    self.recoverCapturePermissionsIfNeeded()
-                    return
-                }
+                let previouslyReady = self.captureAccessReady
+                self.recoverCapturePermissionsIfNeeded()
+                guard previouslyReady && self.captureAccessReady else { return }
                 if self.deferredConfiguration {
                     self.deferredConfiguration = false
                     self.applyConfiguration()
@@ -2820,7 +2869,7 @@ extension CameraManager {
                 }
                 self.observeRuntimeErrors(for: self.configurationID)
                 self.applyOrientation()
-                self.restorePreviewAudioMeterIfSafe()
+                self.syncPreviewAudioMeterIfSafe()
                 self.startMicrophoneMeter()
                 if restart && !self.session.isRunning && !self.session.isInterrupted {
                     self.error = .configurationFailed("未能恢复双摄预览，请重新选择镜头")

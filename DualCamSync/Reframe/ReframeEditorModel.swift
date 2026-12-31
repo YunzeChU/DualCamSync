@@ -1,7 +1,9 @@
 import AVFoundation
+import CoreGraphics
 import Foundation
 import Observation
 import PhotosUI
+import SwiftUI
 
 @MainActor
 @Observable

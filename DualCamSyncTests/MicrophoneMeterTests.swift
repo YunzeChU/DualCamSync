@@ -1,8 +1,50 @@
 import AVFoundation
+import UIKit
 import XCTest
 @testable import DualCamSync
 
 final class MicrophoneMeterTests: XCTestCase {
+    #if DEBUG && targetEnvironment(simulator)
+    @MainActor
+    func testAppLifecycleLeavesRecorderAudioUntouchedAcrossBothModes() {
+        let camera = CameraManager(previewOnly: true)
+        camera.configureLensPreviewForTesting()
+        for mode in RecordingMode.allCases {
+            camera.mode = mode
+            for (starting, recording, finalizing) in [
+                (true, false, false), (true, true, false), (false, true, false), (false, false, true)
+            ] {
+                camera.isStarting = starting
+                camera.isRecording = recording
+                camera.isFinalizing = finalizing
+                for state in [UIApplication.State.background, .inactive, .active] {
+                    XCTAssertNil(camera.previewMeterConnectionTarget(state: state, running: true, interrupted: false),
+                                 "\(mode) must not write the audio connection during a take, even on resume")
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testOnlyIdleRunningPreviewMayRestoreAudioOrSuspendTheDedicatedTap() {
+        let camera = CameraManager(previewOnly: true)
+        camera.configureDeniedPreviewForTesting()
+        XCTAssertNil(camera.previewMeterConnectionTarget(state: .active, running: true, interrupted: false))
+        camera.configureLensPreviewForTesting()
+        for mode in RecordingMode.allCases {
+            camera.mode = mode
+            XCTAssertEqual(camera.previewMeterConnectionTarget(state: .active, running: true, interrupted: false), true)
+            XCTAssertNil(camera.previewMeterConnectionTarget(state: .active, running: false, interrupted: false))
+            XCTAssertNil(camera.previewMeterConnectionTarget(state: .active, running: true, interrupted: true))
+            XCTAssertNil(camera.previewMeterConnectionTarget(state: .inactive, running: true, interrupted: false))
+            let background = camera.previewMeterConnectionTarget(state: .background, running: true, interrupted: false)
+            if mode == .dualFiles { XCTAssertEqual(background, false) } else { XCTAssertNil(background) }
+        }
+        XCTAssertTrue(camera.beginReframeEditor(countingDown: false))
+        XCTAssertNil(camera.previewMeterConnectionTarget(state: .active, running: true, interrupted: false))
+    }
+    #endif
+
     func testSilenceIsValidButMissingSamplesAreUnavailable() {
         XCTAssertEqual(MicrophoneMeter.normalizedPower([-160]), 0)
         XCTAssertNil(MicrophoneMeter.normalizedPower([]))

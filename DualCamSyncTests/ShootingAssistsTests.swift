@@ -3,6 +3,44 @@ import UIKit
 @testable import DualCamSync
 
 final class ShootingAssistsTests: XCTestCase {
+    func testShutterCannotFireWhenSecondFingerTouchesBlackBarOrSettingsThenLiftsFirst() {
+        let history = ShutterContactHistory()
+        let input = MeteringInput()
+        var shutter = ShutterTouchSequence(history: history)
+        for extraContacts in 1...3 {
+            history.invalidate() // 快门第一指，先由窗口观察，再送到按钮。
+            XCTAssertTrue(shutter.begin(input, touchCount: 1))
+            for _ in 0..<extraContacts { history.invalidate() }
+            // 无 touchesMoved，无取景区手势，第二指已抬起，结束事件只剩快门上的一指。
+            XCTAssertFalse(shutter.finish(input, touchCount: 1, inside: true))
+            history.invalidate()
+            XCTAssertTrue(shutter.begin(input, touchCount: 1))
+            XCTAssertTrue(shutter.finish(input, touchCount: 1, inside: true))
+        }
+        let pip = input.beginPiP(localCount: 1, totalCount: 1)
+        history.invalidate()
+        XCTAssertTrue(input.owns(pip), "被动观察器不能取消原有画中画缩放")
+    }
+
+    @MainActor
+    func testPassiveContactObserverDetachesWithoutChangingTheWindow() async {
+        let anchor = CaptureContactObserver.Anchor()
+        let history = ShutterContactHistory()
+        anchor.history = history
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 375, height: 667))
+        let originallyMultiTouch = window.isMultipleTouchEnabled
+        window.addSubview(anchor)
+        XCTAssertTrue(anchor.observer.view === window)
+        XCTAssertFalse(anchor.observer.cancelsTouchesInView)
+        XCTAssertFalse(anchor.observer.delaysTouchesBegan)
+        XCTAssertFalse(anchor.observer.delaysTouchesEnded)
+        XCTAssertEqual(window.isMultipleTouchEnabled, originallyMultiTouch)
+        let previous = history.revision
+        anchor.removeFromSuperview()
+        XCTAssertNil(anchor.observer.view)
+        XCTAssertNotEqual(history.revision, previous)
+    }
+
     func testTouchFromASecondFingerCannotFireAfterTheFirstFingerLifts() {
         let input = MeteringInput()
         var shutter = ShutterTouchSequence()

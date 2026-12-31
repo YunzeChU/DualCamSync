@@ -33,12 +33,26 @@ final class ShootingAssists {
     }
 }
 
-/// 与小窗、对焦共用同一个手势代号。另一指进入任意取景区后，即使它先离开，
-/// 本次快门按压仍会失效。只有全新的一次单指按下才能再次触发快门。
+/// 每个取景页只记录触点到达的次序，不保存位置或事件。UIWindow 先分发手势，
+/// 快门按下时读到的已是本次触点的序号。后续任何新触点都会使该序号过期。
+final class ShutterContactHistory {
+    private(set) var revision: UInt = 0
+    func invalidate() { revision &+= 1 }
+}
+
+/// 同时核对取景区共享的手势代号和窗口触点序号。另一指在黑边或滑块上按下，
+/// 即使先抬起，快门也不能再触发。新的一次单指点击无需等待。
 struct ShutterTouchSequence {
+    let history: ShutterContactHistory
     private var token: UUID?
+    private var revision: UInt = 0
+
+    init(history: ShutterContactHistory = ShutterContactHistory()) {
+        self.history = history
+    }
 
     mutating func begin(_ input: MeteringInput, touchCount: Int) -> Bool {
+        revision = history.revision
         token = input.begin(touchCount: touchCount)
         return token != nil
     }
@@ -50,7 +64,7 @@ struct ShutterTouchSequence {
 
     mutating func finish(_ input: MeteringInput, touchCount: Int, inside: Bool) -> Bool {
         defer { cancel(input) }
-        return inside && touchCount == 1 && input.owns(token)
+        return inside && touchCount == 1 && revision == history.revision && input.owns(token)
     }
 }
 

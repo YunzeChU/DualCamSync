@@ -18,7 +18,7 @@ struct GlassPressStyle: ButtonStyle {
 /// 且 .allowsHitTesting(false) 不参与命中。
 struct GlassIconButton: View {
     let systemImage: String
-    var size: CGFloat = 48
+    var size: CGFloat = CaptureControlLayout.buttonDiameter
     let action: () -> Void
 
     var body: some View {
@@ -46,6 +46,7 @@ struct GlassIconButton: View {
 /// 录制快门按钮（仿原生相机：白圈 + 白色圆钮，录制中变为红色圆角方块）
 struct ShutterButton: View {
     let input: MeteringInput
+    let history: ShutterContactHistory
     let isRecording: Bool
     let isFinalizing: Bool
     var isStarting = false
@@ -96,10 +97,10 @@ struct ShutterButton: View {
             .accessibilityHidden(true)
             .allowsHitTesting(false)
             .opacity(canStart || countingDown || isRecording || isFinalizing || isStarting ? 1 : 0.44)
-            ShutterTouchButton(input: input, enabled: enabled, label: label, action: action)
-                .frame(width: 84, height: 84)
+            ShutterTouchButton(input: input, history: history, enabled: enabled, label: label, action: action)
+                .frame(width: CaptureControlLayout.shutterDiameter, height: CaptureControlLayout.shutterDiameter)
         }
-        .frame(width: 84, height: 84)
+        .frame(width: CaptureControlLayout.shutterDiameter, height: CaptureControlLayout.shutterDiameter)
         .contentShape(Circle())
     }
 
@@ -116,6 +117,7 @@ struct ShutterButton: View {
 /// 把拖动、测光或缩放时落到快门上的另一指当成独立点击。
 private struct ShutterTouchButton: UIViewRepresentable {
     let input: MeteringInput
+    let history: ShutterContactHistory
     let enabled: Bool
     let label: String
     let action: () -> Void
@@ -130,6 +132,10 @@ private struct ShutterTouchButton: UIViewRepresentable {
 
     func updateUIView(_ button: Surface, context: Context) {
         if !enabled || button.input !== input { button.resetPress() }
+        if button.sequence.history !== history {
+            button.resetPress()
+            button.sequence = ShutterTouchSequence(history: history)
+        }
         button.input = input
         button.isEnabled = enabled
         button.accessibilityLabel = label
@@ -145,7 +151,7 @@ private struct ShutterTouchButton: UIViewRepresentable {
         weak var input: MeteringInput?
         var action: (() -> Void)?
         private var pressedAction: (() -> Void)?
-        private var sequence = ShutterTouchSequence()
+        var sequence = ShutterTouchSequence()
 
         override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
             hypot(point.x - bounds.midX, point.y - bounds.midY) <= min(bounds.width, bounds.height) / 2

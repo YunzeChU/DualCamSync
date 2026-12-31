@@ -1,4 +1,5 @@
 import CoreLocation
+import Observation
 import SwiftUI
 import UIKit
 
@@ -9,7 +10,7 @@ struct SettingsPanel: View {
     let onDismiss: () -> Void
     @Environment(CameraManager.self) private var camera
     @Environment(\.dynamicTypeSize) private var typeSize
-    @Observable private final class Selection { var slot: CameraSlot? }
+    @Observable final class Selection { var slot: CameraSlot? }
     @State private var selection = Selection()
 
     private var policy: CaptureSettingsPolicy {
@@ -72,15 +73,16 @@ struct SettingsPanel: View {
                    editable: policy.outputEditable,
                    unavailable: spatialAudioReason,
                    set: camera.setSpatialAudio)
-            if policy.outputEditable && camera.spatialAudioEnabled && !camera.spatialAudioActive {
-                recoveryAction("取消分别保存时的空间音频偏好") { camera.setSpatialAudio(false) }
+            if camera.mode == .dualFiles && policy.outputEditable &&
+                camera.spatialAudioEnabled && !camera.spatialAudioActive {
+                recoveryAction("关闭空间音频") { camera.setSpatialAudio(false) }
             }
             locationOption
         }
     }
 
     private var spatialAudioReason: String? {
-        guard camera.mode == .dualFiles else { return "仅分别保存时可用" }
+        guard camera.mode == .dualFiles else { return "仅“分别保存”可用" }
         guard camera.isSpatialAudioAvailable else { return "当前麦克风不支持" }
         if camera.spatialAudioEnabled != camera.spatialAudioActive { return "音频输入尚未就绪" }
         return nil

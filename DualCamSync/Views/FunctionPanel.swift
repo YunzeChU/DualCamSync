@@ -1,7 +1,14 @@
 import SwiftUI
 
+@Observable
+final class FunctionPanelExpansion {
+    var key: String?
+    var showingPresets = false
+    var applied = false
+}
+
 struct FunctionPanel: View {
-    let canvas: CGSize
+    let controls: CaptureControlLayout
     let countingDown: Bool
     let onReframe: () -> Void
     let onDismiss: () -> Void
@@ -9,12 +16,7 @@ struct FunctionPanel: View {
 
     @Environment(CameraManager.self) private var camera
     @Environment(ShootingAssists.self) private var assists
-    @Observable private final class Expansion {
-        var key: String?
-        var showingPresets = false
-        var applied = false
-    }
-    @State private var expansion = Expansion()
+    @State private var expansion = FunctionPanelExpansion()
     private var locked: Bool {
         camera.orientationLocked || countingDown || !camera.captureAccessReady
     }
@@ -38,7 +40,7 @@ struct FunctionPanel: View {
                                    value: camera.pipFraming.composition.appearance.form.title,
                                    disabled: !camera.canEditPiP || !camera.captureAccessReady)
                         if expansion.key == "pip" {
-                            PiPAppearanceOptions(canvas: canvas, onReset: onResetPiP)
+                            PiPAppearanceOptions(controls: controls, onReset: onResetPiP)
                         }
                     }
                     disclosure("assists", title: "拍摄辅助", value: assists.summary)
@@ -62,7 +64,9 @@ struct FunctionPanel: View {
         .sheet(isPresented: Binding(get: { expansion.showingPresets },
                                     set: { expansion.showingPresets = $0 }),
                onDismiss: { if expansion.applied { onDismiss() } }) {
-            ShootingPresetSheet(camera: camera, countingDown: countingDown) { expansion.applied = true }
+            ShootingPresetSheet(camera: camera, countingDown: countingDown, controls: controls) {
+                expansion.applied = true
+            }
         }
     }
 
