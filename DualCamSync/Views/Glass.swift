@@ -2,6 +2,18 @@ import SwiftUI
 import UIKit
 
 extension View {
+    func captureChoiceBackground(active: Bool, emphasis: Bool = false) -> some View {
+        let fill: Color = active ? (emphasis ? .yellow : .black.opacity(0.42)) : .white.opacity(0.12)
+        return background(fill, in: RoundedRectangle(cornerRadius: 12))
+            .overlay {
+                if active && !emphasis {
+                    RoundedRectangle(cornerRadius: 12)
+                        .strokeBorder(.yellow.opacity(0.9), lineWidth: 1.5)
+                        .allowsHitTesting(false)
+                }
+            }
+    }
+
     func glassCapsule() -> some View {
         background {
             Capsule().fill(.black.opacity(0.35))
@@ -45,6 +57,17 @@ struct CapturePanelLayout {
     }
 }
 
+@Observable
+final class CapturePanelScrollState {
+    static let bottomPadding: CGFloat = 16
+    var hasMore = false
+
+    static func moreBelow(contentHeight: CGFloat, visibleEnd: CGFloat, viewportHeight: CGFloat) -> Bool {
+        let end = contentHeight - bottomPadding
+        return viewportHeight > 0 && end > viewportHeight + 0.5 && end > visibleEnd + 0.5
+    }
+}
+
 /// 标题和关闭键固定，滚动区可随安全区缩短。单独的透明命中层拦截面板空白，
 /// 避免误点下方的取景或收起遮罩。玻璃效果只用于小控件。
 struct CapturePanel<Content: View>: View {
@@ -52,6 +75,7 @@ struct CapturePanel<Content: View>: View {
     let onDismiss: () -> Void
     private let content: Content
     @Environment(CameraManager.self) private var camera
+    @State private var scrollState = CapturePanelScrollState()
 
     init(title: String, onDismiss: @escaping () -> Void, @ViewBuilder content: () -> Content) {
         self.title = title
@@ -62,8 +86,20 @@ struct CapturePanel<Content: View>: View {
     var body: some View {
         VStack(spacing: 6) {
             HStack {
-                Text(title).font(.title3.bold()).accessibilityAddTraits(.isHeader)
+                Text(title).font(.title3.bold()).accessibilityAddTraits(.isHeader).layoutPriority(1)
                 Spacer()
+                if scrollState.hasMore {
+                    ViewThatFits(in: .horizontal) {
+                        Label("上滑查看更多", systemImage: "arrow.up").fixedSize()
+                        Label("上滑", systemImage: "arrow.up").fixedSize()
+                        Image(systemName: "arrow.up")
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.83))
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                    .accessibilityLabel("下方还有更多选项")
+                    .allowsHitTesting(false)
+                }
                 GlassIconButton(systemImage: "xmark", size: 44, action: onDismiss)
                     .accessibilityLabel("关闭\(title)")
             }
@@ -81,10 +117,17 @@ struct CapturePanel<Content: View>: View {
                 content
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16)
-                    .padding(.bottom, 16)
+                    .padding(.bottom, CapturePanelScrollState.bottomPadding)
             }
             .scrollIndicators(.visible)
             .scrollIndicatorsFlash(onAppear: true)
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                CapturePanelScrollState.moreBelow(contentHeight: geometry.contentSize.height,
+                                                  visibleEnd: geometry.visibleRect.maxY,
+                                                  viewportHeight: geometry.containerSize.height)
+            } action: { _, hasMore in
+                scrollState.hasMore = hasMore
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .foregroundStyle(.white)
@@ -105,6 +148,7 @@ struct CaptureChoices<Item: Hashable>: View {
     let values: [Item]
     let selected: Item
     let label: (Item) -> String
+    var emphasis = false
     var enabled: (Item) -> Bool = { _ in true }
     let select: (Item) -> Void
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -117,6 +161,7 @@ struct CaptureChoices<Item: Hashable>: View {
             ForEach(values, id: \.self) { value in
                 let active = value == selected
                 let available = enabled(value)
+                let tint: Color = active ? (emphasis ? .black : .yellow) : .white
                 Button {
                     if available && !active { select(value) }
                 } label: {
@@ -127,9 +172,8 @@ struct CaptureChoices<Item: Hashable>: View {
                         .padding(.horizontal, 4)
                         .padding(.vertical, 5)
                         .frame(maxWidth: .infinity, minHeight: 44)
-                        .foregroundStyle(active ? Color.black : Color.white)
-                        .background(active ? Color.yellow : Color.white.opacity(0.12),
-                                    in: RoundedRectangle(cornerRadius: 12))
+                        .foregroundStyle(tint)
+                        .captureChoiceBackground(active: active, emphasis: emphasis)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)

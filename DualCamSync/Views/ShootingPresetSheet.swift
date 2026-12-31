@@ -23,6 +23,8 @@ struct ShootingPresetSheet: View {
     }
 
     private var busy: Bool { !camera.captureAccessReady || camera.orientationLocked || countingDown }
+    private var needsName: Bool { name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var detailColor: Color { Color.primary.opacity(0.83) }
 
     var body: some View {
         NavigationStack {
@@ -32,13 +34,15 @@ struct ShootingPresetSheet: View {
                         Text("部分预设数据无法读取，原始数据已保留。").foregroundStyle(.orange)
                     }
                     saveSection.id("save")
-                    Section("我的预设") {
+                    Section {
                         if store.presets.isEmpty {
-                            Text("给当前配置命名并保存，下次点选即可使用。").foregroundStyle(.secondary)
+                            Text("给当前配置命名并保存，下次点选即可使用。").foregroundStyle(detailColor)
                         }
                         ForEach(store.presets) { item in
                             presetRow(item)
                         }
+                    } header: {
+                        Text("我的预设").foregroundStyle(detailColor)
                     }
                 }
                 .scrollDismissesKeyboard(.interactively)
@@ -62,23 +66,29 @@ struct ShootingPresetSheet: View {
                 Button("取消", role: .cancel) {}
             }
         }
+        .preferredColorScheme(.dark)
+        .tint(.yellow)
     }
 
     private var saveSection: some View {
         Section {
             if let value = editing?.configuration ?? camera.shootingConfiguration {
                 description(value)
-                TextField("如「旅行双机位」", text: $name)
+                TextField("预设名称", text: $name,
+                          prompt: Text("输入名称，如「旅行双机位」").foregroundColor(.primary.opacity(0.65)))
                     .submitLabel(.done)
-                    .onSubmit { if !busy && !store.blocked { save(value) } }
+                    .onSubmit { if !busy && !store.blocked && !needsName { save(value) } }
                 HStack {
                     Button(editing == nil ? "保存当前配置" : "确认重命名") {
                         save(value)
                     }
-                    .disabled(busy || store.blocked || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(busy || store.blocked || needsName)
                     if editing != nil {
                         Spacer()
                         Button("取消重命名", action: clearName)
+                    } else if needsName && !busy && !store.blocked {
+                        Spacer()
+                        Text("填写名称后可保存").font(.footnote).foregroundStyle(detailColor)
                     }
                 }
                 .buttonStyle(.borderless)
@@ -87,8 +97,10 @@ struct ShootingPresetSheet: View {
             }
         } header: {
             Text(editing == nil ? "保存当前拍摄设置" : "重命名「\(editing?.name ?? "")」")
+                .foregroundStyle(detailColor)
         } footer: {
-            Text("包含镜头、布局、小窗样式、录制模式、画质、HDR、防抖和空间音频偏好。不会更改拍摄地点权限。")
+            Text("包含镜头、布局、小窗样式、成片方式、画质、HDR、防抖和空间音频偏好。不会更改拍摄地点权限。")
+                .font(.footnote).foregroundStyle(detailColor)
         }
     }
 
@@ -108,6 +120,7 @@ struct ShootingPresetSheet: View {
                         Text(item.name).font(.headline).lineLimit(2)
                         if current {
                             Label("当前", systemImage: "checkmark.circle.fill")
+                                .labelStyle(.titleAndIcon)
                                 .font(.caption.weight(.medium)).foregroundStyle(.yellow).fixedSize()
                         }
                     }
@@ -127,11 +140,13 @@ struct ShootingPresetSheet: View {
                 Button("重命名") { name = item.name; editing = item }
                 Button("删除", role: .destructive) { deleting = item }
             } label: {
-                Image(systemName: "ellipsis.circle").frame(width: 44, height: 44)
+                Image(systemName: "ellipsis.circle")
+                    .font(.title3).foregroundStyle(Color.yellow).frame(width: 44, height: 44)
             }
             .disabled(editing != nil)
             .accessibilityLabel("管理\(item.name)")
         }
+        .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
     }
 
     private func clearName() {
@@ -154,7 +169,7 @@ struct ShootingPresetSheet: View {
             Text("\(lenses) · \(value.layout.displayName) · \(value.mode.displayName)")
             Text("\(value.preset.displayName) \(value.preset.frameRateText) · \(value.hdr ? "10-bit HDR" : "SDR")")
         }
-        .font(.caption)
-        .foregroundStyle(.secondary)
+        .font(.footnote.weight(.medium))
+        .foregroundStyle(detailColor)
     }
 }

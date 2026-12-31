@@ -16,7 +16,17 @@ struct FunctionPanel: View {
 
     @Environment(CameraManager.self) private var camera
     @Environment(ShootingAssists.self) private var assists
-    @State private var expansion = FunctionPanelExpansion()
+    @State private var localExpansion = FunctionPanelExpansion()
+    #if DEBUG && targetEnvironment(simulator)
+    @Environment(FunctionPanelExpansion.self) private var previewExpansion: FunctionPanelExpansion?
+    #endif
+
+    private var expansion: FunctionPanelExpansion {
+        #if DEBUG && targetEnvironment(simulator)
+        if camera.isLensPreviewForTesting, let previewExpansion { return previewExpansion }
+        #endif
+        return localExpansion
+    }
     private var locked: Bool {
         camera.orientationLocked || countingDown || !camera.captureAccessReady
     }
@@ -60,6 +70,14 @@ struct FunctionPanel: View {
                 guard let key else { return }
                 withAnimation(.snappy) { scroll.scrollTo(key, anchor: .top) }
             }
+            #if DEBUG && targetEnvironment(simulator)
+            .task {
+                guard camera.isLensPreviewForTesting, let key = previewExpansion?.key else { return }
+                // 复用真实展开项及滚动容器，等内容首次排版后定位到小节标题。
+                await Task.yield()
+                if !Task.isCancelled { scroll.scrollTo(key, anchor: .top) }
+            }
+            #endif
         }
         .sheet(isPresented: Binding(get: { expansion.showingPresets },
                                     set: { expansion.showingPresets = $0 }),
@@ -74,7 +92,7 @@ struct FunctionPanel: View {
         VStack(alignment: .leading, spacing: 6) {
             heading("成片方式")
             CaptureChoices(values: RecordingMode.allCases, selected: camera.mode,
-                           label: { $0.displayName }, enabled: { _ in !locked }) { mode in
+                           label: { $0.displayName }, emphasis: true, enabled: { _ in !locked }) { mode in
                 guard !locked else { return }
                 expansion.key = nil
                 camera.setMode(mode)

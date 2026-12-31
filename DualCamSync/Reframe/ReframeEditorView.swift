@@ -11,6 +11,7 @@ struct ReframeEditorView: View {
     @State private var selection: [PhotosPickerItem] = []
     @State private var confirmation: Action?
     @State private var share: ReframeShare?
+    @State private var scrollState = CapturePanelScrollState()
 
     init() {
         _editor = State(initialValue: ReframeEditorModel())
@@ -119,8 +120,8 @@ struct ReframeEditorView: View {
                         .buttonStyle(.borderedProminent)
                         .tint(.yellow)
                         .foregroundStyle(.black)
-                        Text("建议选择同一次双文件录制的两段视频。只读取所选视频，导出时另存，不修改原片。")
-                            .font(.footnote).foregroundStyle(.secondary)
+                        Text("建议选择同一次「分别保存」的两段视频。只读取所选视频，导出时另存，不修改原片。")
+                            .font(.subheadline).foregroundStyle(.white.opacity(0.82))
                     }
                     .frame(maxWidth: wide ? min(proxy.size.width * 0.36, 320) : 440, alignment: .leading)
                 }
@@ -147,17 +148,26 @@ struct ReframeEditorView: View {
                         if let status = editor.status {
                             Text(status).font(.subheadline).foregroundStyle(.yellow)
                         }
-                        ReframeControls(editor: editor, source: source, plan: plan)
+                        ReframeControls(editor: editor, source: source, plan: plan, hasMore: scrollState.hasMore)
                             .disabled(!editor.canEdit)
                         Button("重新选片") { request(.replace) }
                             .buttonStyle(.bordered)
                             .disabled(editor.needsRender)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.bottom, 18)
+                    .padding(.bottom, CapturePanelScrollState.bottomPadding)
                 }
                 .id(editor.pendingOutput)
                 .scrollBounceBehavior(.basedOnSize)
+                .scrollIndicators(.visible)
+                .scrollIndicatorsFlash(onAppear: true)
+                .onScrollGeometryChange(for: Bool.self) { geometry in
+                    CapturePanelScrollState.moreBelow(contentHeight: geometry.contentSize.height,
+                                                      visibleEnd: geometry.visibleRect.maxY,
+                                                      viewportHeight: geometry.containerSize.height)
+                } action: { _, hasMore in
+                    scrollState.hasMore = hasMore
+                }
             }
         }
         .padding(.horizontal, 14)

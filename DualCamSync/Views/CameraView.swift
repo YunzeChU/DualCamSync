@@ -620,20 +620,23 @@ struct CameraView: View {
     @ViewBuilder
     private func cameraStatus(controls: CaptureControlLayout, height: CGFloat) -> some View {
         let isLandscape = controls.landscape
-        let left = camera.pipFraming.composition.center.x > 0.5
+        let left = camera.layout == .pictureInPicture && camera.pipFraming.composition.center.x > 0.5
         let inset = windowInsets
+        // 横屏两侧常有取景区外的黑边，状态和警告都从画布内侧开始排版。
+        let leading = max(controls.canvas.minX + 16, inset.left + 8)
+        let trailing = max(controls.canvas.minX + 16, isLandscape ? max(18, inset.right) + 96 : inset.right + 8)
         let bottom = isLandscape ? max(inset.bottom, 24) : CapturePanelLayout.bottomBarInset(inset) + 90
         let centerY = controls.center(of: camera.pipFraming).y
         let liftStatus = camera.layout == .pictureInPicture &&
             centerY > height - bottom - 96 && centerY < height - bottom + 28
         MicrophoneMeterView(meter: camera.microphoneMeter, compact: compact,
-                            allowSettings: !camera.orientationLocked && !ui.countdown.active)
-                .frame(maxWidth: .infinity, maxHeight: .infinity,
-                       alignment: left ? .topLeading : .topTrailing)
-                .padding(.top, max(inset.top + 48, 54))
-                .padding(.leading, max(16, inset.left + 8))
-                .padding(.trailing, isLandscape ? max(18, inset.right) + 88 : 16)
-                .zIndex(7)
+                            allowSettings: !camera.orientationLocked && !ui.countdown.active, alignLeft: left)
+            .frame(maxWidth: .infinity, maxHeight: .infinity,
+                   alignment: left ? .topLeading : .topTrailing)
+            .padding(.top, max(inset.top + 48, 54))
+            .padding(.leading, leading)
+            .padding(.trailing, trailing)
+            .zIndex(7)
 
         VStack(alignment: .leading, spacing: 4) {
             if let message = camera.degradationBanner {
@@ -651,8 +654,8 @@ struct CameraView: View {
         }
         .allowsHitTesting(false)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: liftStatus ? .topLeading : .bottomLeading)
-        .padding(.leading, max(16, inset.left + 8))
-        .padding(.trailing, isLandscape ? max(18, inset.right) + 88 : 16)
+        .padding(.leading, leading)
+        .padding(.trailing, trailing)
         .padding(.top, liftStatus ? max(114, inset.top + 108) : 0)
         .padding(.bottom, liftStatus ? 0 : bottom)
         .zIndex(7)

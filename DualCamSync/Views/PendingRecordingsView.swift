@@ -78,7 +78,7 @@ struct PendingRecordingsView: View {
             }
             if camera.hasVideosToRetry {
                 Button { retry() } label: {
-                    Label("重试保存全部未存视频", systemImage: "arrow.clockwise")
+                    Label("全部重试保存", systemImage: "arrow.clockwise")
                         .frame(minHeight: 44)
                 }
                 .disabled(!camera.canManagePendingVideos)

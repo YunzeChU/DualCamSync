@@ -1862,9 +1862,15 @@ final class CameraManager {
         return slot == .a ? "上方" : "下方"
     }
 
+    func lensDisplayName(for slot: CameraSlot) -> String {
+        if let camera = slot == .a ? cameraA : cameraB {
+            return camera.position == .front ? "前置相机" : "后置\(camera.displayName)"
+        }
+        return lensID(for: slot).flatMap { lensName(forID: $0) } ?? "未连接"
+    }
+
     func lensLabel(for slot: CameraSlot) -> String {
-        let camera = slot == .a ? cameraA : cameraB
-        let name = camera?.displayName ?? lensID(for: slot).flatMap { lensName(forID: $0) } ?? "未连接"
+        let name = (slot == .a ? cameraA : cameraB)?.displayName ?? lensDisplayName(for: slot)
         return "\(role(for: slot)) · \(name)（\(slot.displayName)）"
     }
 

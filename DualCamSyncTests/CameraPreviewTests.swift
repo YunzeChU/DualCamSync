@@ -106,7 +106,7 @@ final class CameraPreviewTests: XCTestCase {
     @MainActor
     func testLandscapeScreens() async throws {
         try await capture("FunctionLandscape", landscape: true, panel: .function)
-        try await capture("SettingsLandscape", landscape: true, panel: .settings)
+        try await capture("SettingsLandscape", landscape: true, panel: .settings, mode: .composite)
         try await capture("RecordingLandscape", landscape: true, recording: true)
     }
 
@@ -114,6 +114,13 @@ final class CameraPreviewTests: XCTestCase {
     func testCompactScreens() async throws {
         try await capture("SmallLargeText", small: true, panel: .function, type: .accessibility1)
         try await capture("SmallLandscape", landscape: true, small: true, panel: .settings)
+    }
+
+    @MainActor
+    func testExpandedOptionsAndSplitScreen() async throws {
+        try await capture("PiPStyles", panel: .function, mode: .composite, section: "pip")
+        try await capture("AssistOptions", panel: .function, section: "assists")
+        try await capture("SplitGrid", mode: .composite, splitGrid: true)
     }
 
     @MainActor
@@ -136,6 +143,9 @@ final class CameraPreviewTests: XCTestCase {
         try await attachDCSPreview(screen, named: "ShutterClearance", size: size)
         XCTAssertNotEqual(camera.pipFraming, overlap)
         XCTAssertEqual(camera.pipFraming, controls.settled(overlap))
+        let bottom = controls.canvas.minY + camera.pipFraming.composition.rect(in: controls.canvas.size).maxY
+        let gap = controls.shutter.y - CaptureControlLayout.shutterOuterRadius - bottom
+        XCTAssertEqual(gap, 8, accuracy: 0.01)
         XCTAssertGreaterThan(controls.shutter.y - controls.center(of: camera.pipFraming).y, 64)
         XCTAssertTrue(camera.isRecording)
         XCTAssertFalse(camera.session.isRunning)
@@ -146,7 +156,8 @@ final class CameraPreviewTests: XCTestCase {
     @MainActor
     private func capture(_ name: String, landscape: Bool = false, small: Bool = false,
                          panel: Panel? = nil, type: DynamicTypeSize = .large,
-                         recording: Bool = false, denied: Bool = false) async throws {
+                         recording: Bool = false, denied: Bool = false, mode: RecordingMode = .dualFiles,
+                         section: String? = nil, splitGrid: Bool = false) async throws {
         let portrait = small ? CGSize(width: 320, height: 568) : CGSize(width: 393, height: 852)
         let size = landscape ? CGSize(width: portrait.height, height: portrait.width) : portrait
         let insets = small ? UIEdgeInsets.zero : landscape
@@ -162,6 +173,7 @@ final class CameraPreviewTests: XCTestCase {
             XCTAssertTrue(camera.captureAccessReady)
         }
         camera.interfaceOrientation = landscape ? .landscapeRight : .portrait
+        camera.mode = mode
         if recording {
             camera.isRecording = true
             camera.recordingElapsed = 73
@@ -172,13 +184,39 @@ final class CameraPreviewTests: XCTestCase {
         let ui = CameraUIState(assists: ShootingAssists(defaults: nil))
         ui.showingFunction = panel == .function
         ui.showingSettings = panel == .settings
+        let expansion = FunctionPanelExpansion()
+        expansion.key = section
+        if section == "pip" {
+            var framing = camera.pipFraming
+            framing.composition.appearance = PiPAppearance(form: .circle, border: .fine, tint: .gold,
+                                                           opacity: 0.85, snapToEdges: true)
+            camera.setPiPFraming(framing, in: CaptureControlLayout(size: size).canvas.size)
+        } else if section == "assists" {
+            ui.assists.delay = .five
+            ui.assists.grid = true
+            ui.assists.safeArea = true
+            ui.assists.compact = true
+        } else if splitGrid {
+            camera.layout = .split
+            ui.assists.grid = true
+        }
         let screen = CameraView(previewing: camera, ui: ui, insets: insets) { slot in
             AnyView(SyntheticLandscape(slot: slot))
         }
-        try await attachDCSPreview(screen.environment(\.dynamicTypeSize, type), named: name, size: size)
+        let view = screen.environment(\.dynamicTypeSize, type).environment(expansion)
+        try await attachDCSPreview(view, named: name, size: size)
         XCTAssertFalse(camera.session.isRunning)
         XCTAssertEqual(camera.isRecording, recording)
         XCTAssertTrue(camera.pendingVideoURLs.isEmpty)
+    }
+
+    func testScrollHintDescribesOnlyHiddenContentAndIgnoresBottomPadding() {
+        XCTAssertFalse(CapturePanelScrollState.moreBelow(contentHeight: 516, visibleEnd: 500, viewportHeight: 500))
+        XCTAssertTrue(CapturePanelScrollState.moreBelow(contentHeight: 800, visibleEnd: 320, viewportHeight: 320))
+        XCTAssertTrue(CapturePanelScrollState.moreBelow(contentHeight: 800, visibleEnd: 780, viewportHeight: 320))
+        XCTAssertFalse(CapturePanelScrollState.moreBelow(contentHeight: 800, visibleEnd: 784, viewportHeight: 320))
+        XCTAssertFalse(CapturePanelScrollState.moreBelow(contentHeight: 800, visibleEnd: 805, viewportHeight: 320))
+        XCTAssertFalse(CapturePanelScrollState.moreBelow(contentHeight: 800, visibleEnd: 0, viewportHeight: 0))
     }
 
     func testPanelStaysInsideSafeAreaAndClearOfTheShutter() {
@@ -206,7 +244,7 @@ final class CameraPreviewTests: XCTestCase {
 
 /// 仅替代相机图像。两路分别绘制湖面山峰和夕阳街景，保留亮天空与深色前景，
 /// 其余全部由真实 CameraView、取景几何和控制组件渲染。
-private struct SyntheticLandscape: View {
+struct SyntheticLandscape: View {
     let slot: CameraSlot
 
     var body: some View {

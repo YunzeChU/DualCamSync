@@ -62,10 +62,11 @@ struct ShutterButton: View {
     var body: some View {
         ZStack {
             ZStack {
-                Circle().fill(.black.opacity(0.42)).frame(width: 68, height: 68)
+                Circle().fill(.black.opacity(0.42))
+                    .frame(width: CaptureControlLayout.shutterRingSize, height: CaptureControlLayout.shutterRingSize)
                 Circle()
-                    .stroke(.white, lineWidth: 4)
-                    .frame(width: 68, height: 68)
+                    .stroke(.white, lineWidth: CaptureControlLayout.shutterStroke)
+                    .frame(width: CaptureControlLayout.shutterRingSize, height: CaptureControlLayout.shutterRingSize)
                 if isFinalizing || preparing {
                     VStack(spacing: 2) {
                         ProgressView().tint(.white).controlSize(.small)

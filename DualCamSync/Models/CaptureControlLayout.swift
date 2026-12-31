@@ -3,6 +3,9 @@ import Foundation
 /// 三键和视频画布只在这里定位。画布坐标从左上角起算，写入器仍使用归一化构图。
 struct CaptureControlLayout: Equatable {
     static let shutterDiameter: CGFloat = 84
+    static let shutterRingSize: CGFloat = 68
+    static let shutterStroke: CGFloat = 4
+    static let shutterOuterRadius = (shutterRingSize + shutterStroke) / 2
     static let buttonDiameter: CGFloat = 48
     static let targetHalfSize: CGFloat = 22
     static func bottomOffset(_ inset: CGFloat) -> CGFloat { max(46, inset + 12) }
@@ -56,24 +59,40 @@ struct CaptureControlLayout: Equatable {
         let v0 = across(initial)
         let row = across(shutter)
         let half = Self.targetHalfSize
-        let buttons = [(along(shutter), Self.shutterDiameter / 2 + 1),
-                       (along(function), Self.buttonDiameter / 2 + 1),
-                       (along(settings), Self.buttonDiameter / 2 + 1)]
+        let window = result.composition.rect(in: canvas.size)
+        // 先保护所有按钮的触控区。小窗接近快门时，再按真实轮廓留出 8 pt 的视觉距离。
+        // 超过一个快门直径后逐渐回到仅保护中心的规则，避免大窗牺牲构图空间。
+        let shutterRadius = Self.shutterDiameter / 2 + 1
+        let sideRadius = Self.buttonDiameter / 2 + 1
+        var zones: [(position: CGFloat, radius: CGFloat, halfU: CGFloat, halfV: CGFloat)] = [
+            (along(shutter), shutterRadius, half, half),
+            (along(function), sideRadius, half, half),
+            (along(settings), sideRadius, half, half)
+        ]
+        let longest = max(window.width, window.height)
+        let weight = min(1, max(0, (Self.shutterDiameter + 16 - longest) / 16))
+        if weight > 0 {
+            let corner = result.composition.cornerRadius(for: window.size)
+            let halfU = (landscape ? window.height : window.width) / 2 - corner
+            let halfV = (landscape ? window.width : window.height) / 2 - corner
+            let radius = Self.shutterOuterRadius + 8 + corner
+            zones.append((along(shutter), shutterRadius + weight * (radius - shutterRadius),
+                          half + weight * (halfU - half), half + weight * (halfV - half)))
+        }
 
         // 将按钮半径外扩 1 pt 留出误差，再计算圆与 44 pt 操作方框相切的精确位置。
         func exclusion(at u: CGFloat) -> CGFloat {
             var span: CGFloat = 0
-            for (position, radius) in buttons {
-                let dx = max(0, abs(u - position) - half)
+            for (position, radius, halfU, halfV) in zones {
+                let dx = max(0, abs(u - position) - halfU)
                 if dx < radius - 0.000001 {
-                    span = max(span, half + sqrt(radius * radius - dx * dx))
+                    span = max(span, halfV + sqrt(radius * radius - dx * dx))
                 }
             }
             return span
         }
         guard abs(v0 - row) + 0.000001 < exclusion(at: u0) else { return result }
 
-        let window = result.composition.rect(in: canvas.size)
         let marginX = min(canvas.width / 2, window.width / 2 + PiPComposition.edgeInset)
         let marginY = min(canvas.height / 2, window.height / 2 + PiPComposition.edgeInset)
         let low = CGPoint(x: canvas.minX + marginX, y: canvas.minY + marginY)
@@ -89,7 +108,7 @@ struct CaptureControlLayout: Equatable {
             func candidate(_ v: CGFloat) {
                 guard v >= minV, v <= maxV else { return }
                 let distance = hypot(u - u0, v - v0)
-                if distance < bestDistance {
+                if distance + 0.000001 < bestDistance {
                     bestDistance = distance
                     best = landscape ? CGPoint(x: v, y: u) : CGPoint(x: u, y: v)
                 }
@@ -107,9 +126,9 @@ struct CaptureControlLayout: Equatable {
         consider(u0)
         consider(minU)
         consider(maxU)
-        for (position, radius) in buttons {
-            consider(position - radius - half)
-            consider(position + radius + half)
+        for (position, radius, halfU, _) in zones {
+            consider(position - radius - halfU)
+            consider(position + radius + halfU)
         }
         let lower = max(minU, u0 - bestDistance)
         let upper = min(maxU, u0 + bestDistance)

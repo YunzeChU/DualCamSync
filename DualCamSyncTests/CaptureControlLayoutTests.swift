@@ -38,7 +38,9 @@ final class CaptureControlLayoutTests: XCTestCase {
             let adjusted = portrait.settled(original)
             let point = portrait.center(of: adjusted)
             XCTAssertEqual(point.x, portrait.shutter.x, accuracy: 0.001)
-            XCTAssertEqual(point.y, 514, accuracy: 0.001)
+            XCTAssertEqual(point.y, 501.25, accuracy: 0.001)
+            let bottom = portrait.canvas.minY + adjusted.composition.rect(in: portrait.canvas.size).maxY
+            XCTAssertEqual(portrait.shutter.y - CaptureControlLayout.shutterOuterRadius - bottom, 8, accuracy: 0.001)
             XCTAssertEqual(adjusted.primarySlot, original.primarySlot)
             XCTAssertEqual(adjusted.composition.appearance, original.composition.appearance)
             XCTAssertEqual(adjusted.composition.widthFraction, original.composition.widthFraction)
@@ -82,13 +84,25 @@ final class CaptureControlLayoutTests: XCTestCase {
     func testNearMissMovesMinimallyAndOriginalPositionIsRetainedWhenClear() {
         let center = portrait.shutter
         // 上方比完整避让距离少 0.5 pt，无需在水平方向跳走。
-        let value = framing(portrait, at: CGPoint(x: center.x, y: center.y - 64.5))
+        let value = framing(portrait, at: CGPoint(x: center.x, y: center.y - 77.25))
         let point = portrait.center(of: portrait.settled(value))
-        XCTAssertEqual(point.y, center.y - 65, accuracy: 0.001)
+        XCTAssertEqual(point.y, center.y - 77.75, accuracy: 0.001)
         XCTAssertEqual(point.x, center.x, accuracy: 0.001)
         XCTAssertEqual(portrait.settled(PiPFraming()), PiPFraming())
         let safe = framing(portrait, at: CGPoint(x: 315, y: 110))
         XCTAssertEqual(portrait.settled(safe), safe)
+    }
+
+    func testLargeWindowsKeepTheOriginalCenterProtectionWithoutExtraClearance() {
+        let center = portrait.shutter
+        for form in [PiPAppearance.Form.circle, .square] {
+            let near = framing(portrait, at: center, form: form, width: 0.32)
+            let result = portrait.settled(near)
+            let point = portrait.center(of: result)
+            XCTAssertEqual(point.y, center.y - 65, accuracy: 0.001)
+            XCTAssertEqual(point.x, center.x, accuracy: 0.001)
+            check(result, in: portrait)
+        }
     }
 
     func testPresetAndLegacyFramingUseSameAdaptationWithoutRewritingOriginal() throws {

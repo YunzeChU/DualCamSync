@@ -5,6 +5,7 @@ struct MicrophoneMeterView: View {
     let meter: MicrophoneMeter
     var compact = false
     var allowSettings = true
+    var alignLeft = false
     @Environment(CameraManager.self) private var camera
 
     private var currentReading: MicrophoneMeter.Reading {
@@ -60,6 +61,6 @@ struct MicrophoneMeterView: View {
         .foregroundStyle(.white)
         .padding(8)
         .background(.black.opacity(0.67), in: RoundedRectangle(cornerRadius: 9))
-        .frame(maxWidth: 180, alignment: .leading)
+        .frame(maxWidth: 180, alignment: alignLeft ? .leading : .trailing)
     }
 }

@@ -1,5 +1,6 @@
 #if targetEnvironment(simulator)
 import AVFoundation
+import CoreVideo
 import XCTest
 @testable import DualCamSync
 
@@ -113,11 +114,19 @@ final class ReframeMovieTests: XCTestCase {
 
 extension XCTestCase {
     func writeReframeFixture(_ url: URL, byte: UInt8, portrait: Bool, audio: Bool) async throws {
+        let buffer = try SyntheticMedia.solid(byte)
+        try await writeReframeFixture(url, buffer: buffer, frameCount: 18, portrait: portrait, audio: audio)
+    }
+
+    func writeReframeFixture(_ url: URL, buffer: CVPixelBuffer, frameCount: Int,
+                             portrait: Bool, audio: Bool) async throws {
+        let width = CVPixelBufferGetWidth(buffer)
+        let height = CVPixelBufferGetHeight(buffer)
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
         let video = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 320, AVVideoHeightKey: 180
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height
         ])
-        if portrait { video.transform = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 180, ty: 0) }
+        if portrait { video.transform = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: CGFloat(height), ty: 0) }
         guard writer.canAdd(video) else { throw ReframeError.export }
         writer.add(video)
         let sound = AVAssetWriterInput(mediaType: .audio, outputSettings: [
@@ -128,9 +137,8 @@ extension XCTestCase {
             guard writer.canAdd(sound) else { throw ReframeError.export }
             writer.add(sound)
         }
-        let solid = try SyntheticMedia.solid(byte)
-        let times = (0..<18).map { CMTime(value: Int64($0), timescale: 30) }
-        let frames = try times.map { try SyntheticMedia.video(solid, at: $0) }
+        let times = (0..<frameCount).map { CMTime(value: Int64($0), timescale: 30) }
+        let frames = try times.map { try SyntheticMedia.video(buffer, at: $0) }
         let pcm = audio ? try times.map { try SyntheticMedia.silence(at: $0) } : []
         guard writer.startWriting() else { throw writer.error ?? ReframeError.export }
         writer.startSession(atSourceTime: .zero)

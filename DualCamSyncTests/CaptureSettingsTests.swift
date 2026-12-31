@@ -3,6 +3,15 @@ import XCTest
 @testable import DualCamSync
 
 final class CaptureSettingsTests: XCTestCase {
+    func testExposureCompensationShowsDirectionAndUnsignedZero() {
+        XCTAssertEqual(CaptureSettingsPolicy.exposureLabel(0.3), "+0.3 EV")
+        XCTAssertEqual(CaptureSettingsPolicy.exposureLabel(-0.7), "−0.7 EV")
+        XCTAssertEqual(CaptureSettingsPolicy.exposureLabel(0.02), "+0.02 EV")
+        XCTAssertEqual(CaptureSettingsPolicy.exposureLabel(0), "0.0 EV")
+        XCTAssertEqual(CaptureSettingsPolicy.exposureLabel(-0.0), "0.0 EV")
+        XCTAssertEqual(CaptureSettingsPolicy.exposureLabel(.nan), "— EV")
+    }
+
     func testLensControlsDuringRecordingDoNotUnlockFormatOrLocation() {
         let recording = CaptureSettingsPolicy(accessReady: true, outputLocked: true, lensControlsReady: true)
         XCTAssertFalse(recording.outputEditable)

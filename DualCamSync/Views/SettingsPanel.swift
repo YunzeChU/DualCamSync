@@ -119,8 +119,7 @@ struct SettingsPanel: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.white.opacity(0.88))
                 .accessibilityAddTraits(.isHeader)
-            CaptureChoices(values: camera.visibleSlots, selected: slot,
-                           label: { camera.lensLabel(for: $0) }) { selection.slot = $0 }
+            lensPicker(selected: slot)
             VStack(alignment: .leading, spacing: 2) {
                 exposure(slot)
                 option("锁定对焦", active: camera.focusLockState[slot.index],
@@ -140,11 +139,44 @@ struct SettingsPanel: View {
         }
     }
 
+    private func lensPicker(selected: CameraSlot) -> some View {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 6))
+            : AnyLayout(HStackLayout(spacing: 6))
+        return layout {
+            ForEach(camera.visibleSlots) { slot in
+                let active = selected == slot
+                Button {
+                    selection.slot = slot
+                } label: {
+                    VStack(spacing: 2) {
+                        Text(camera.role(for: slot))
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(active ? Color.yellow : .white)
+                        Text(camera.lensDisplayName(for: slot))
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.88))
+                    }
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 7)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .captureChoiceBackground(active: active)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(camera.lensLabel(for: slot))
+                .accessibilityAddTraits(active ? .isSelected : [])
+            }
+        }
+    }
+
     @ViewBuilder
     private func exposure(_ slot: CameraSlot) -> some View {
         if let range = camera.exposureBiasRange(for: slot) {
             let bias = camera.exposureBias[slot.index]
-            let ev = String(format: "%.1f EV", bias == 0 ? 0 : bias)
+            let ev = CaptureSettingsPolicy.exposureLabel(bias)
             let role = camera.role(for: slot)
             let adjustment = policy.canResetExposure(value: bias, range: range)
             let layout = typeSize.isAccessibilitySize
@@ -234,6 +266,14 @@ struct CaptureSettingsPolicy {
 
     var outputEditable: Bool { accessReady && !outputLocked && lensControlsReady }
     var lensEditable: Bool { accessReady && lensControlsReady }
+
+    static func exposureLabel(_ value: Float) -> String {
+        guard value.isFinite else { return "— EV" }
+        if value == 0 { return "0.0 EV" }
+        let sign = value > 0 ? "+" : "−"
+        // The slider is continuous. Do not show a signed zero near its center.
+        return sign + String(format: abs(value) < 0.05 ? "%.1g EV" : "%.1f EV", abs(value))
+    }
 
     func canResetExposure(value: Float, range: ClosedRange<Float>) -> Bool {
         lensEditable && value.isFinite && value != 0 && range.contains(0)
