@@ -25,19 +25,8 @@ final class CameraUIState {
     init(assists: ShootingAssists = ShootingAssists()) { self.assists = assists }
 }
 
-/// 主界面：双摄预览 + 液态玻璃控制层
-/// -------------------------------------------------------------
-/// 结构仿 iPhone 原生相机（竖屏底部三键 / 横屏右侧三键）：
-///  - 底层：双相机实时预览（分屏 / 画中画，默认画中画）
-///  - 上层：液态玻璃控件：功能键 / 录制键 / 设置键 + 录制中红色计时
-///  - 功能键 → 功能面板：镜头A/B、布局、录制模式、分辨率（二级菜单）
-///  - 设置键 → 设置面板：AE/AF锁定、杜比视界HDR、空间音频、防抖、曝光补偿
-///
-/// 本轮修复要点：
-///  1. 界面极简为 3 个按钮（用户要求"越少越好"）；
-///  2. 预览层纯显示、不拦截触摸（修复按键点不动/不灵敏）；
-///  3. 预览布局用稳定结构，旋转/切布局不重建容器（修复黑屏）；
-///  4. 移除预览画面上的镜头角标（用户认为多余、占空间）。
+/// 实时预览与录像快门共用同一画布，黑色模式栏在画外。
+/// 保留相机容器的稳定层级，旋转或切换布局时无需重建预览。
 struct CameraView: View {
     let appDelegate: AppDelegate
     @State private var camera: CameraManager
@@ -85,9 +74,12 @@ struct CameraView: View {
         let request = ui.countdown.requestID
         GeometryReader { geo in
             let insets = windowInsets
-            let controls = CaptureControlLayout(size: geo.size, bottomInset: insets.bottom, rightInset: insets.right)
+            let controls = CaptureControlLayout(size: geo.size, insets: insets)
             let canvas = controls.canvas
             let layout = CapturePanelLayout(size: geo.size, insets: insets, recording: camera.isRecording)
+            let pip = camera.layout == .pictureInPicture && camera.captureAccessReady ? camera.pipFraming : nil
+            let overlay = controls.overlay(avoiding: pip, recording: camera.isRecording,
+                                           pending: !camera.pendingVideoURLs.isEmpty)
             ZStack {
                 Color.black.ignoresSafeArea()
 
@@ -104,26 +96,28 @@ struct CameraView: View {
                 }
                 if ui.countdown.active {
                     CountdownDisplay(remaining: ui.countdown.remaining)
+                        .frame(width: canvas.width, height: canvas.height)
+                        .position(x: canvas.midX, y: canvas.midY)
                 }
 
-                // 上层：三键控制层（竖屏底部横排 / 横屏右侧竖排）
-                controlOverlay(controls)
+                controlOverlay(controls, overlay: overlay)
                     .zIndex(11)
 
-                // 录制中红色计时（顶部居中）
-                recordingTimerView()
+                recordingTimerView(in: overlay.primary, controls: controls)
 
                 if !presentingPanel {
                     if let issue = camera.missingPermissionSummary, !camera.isRecording {
-                        permissionNotice(issue, isLandscape: controls.landscape)
+                        permissionNotice(issue, controls: controls)
                     } else if camera.captureAccessReady || camera.isRecording {
-                        cameraStatus(controls: controls, height: geo.size.height)
+                        cameraStatus(controls: controls, overlay: overlay)
                     }
-                }
-
-                if !camera.pendingVideoURLs.isEmpty && !compact && !presentingPanel {
-                    pendingRecordingsButton()
-                        .zIndex(8)
+                    if !camera.pendingVideoURLs.isEmpty && !compact {
+                        let target = camera.captureAccessReady || camera.isRecording ? overlay.pending : overlay.primary
+                        pendingRecordingsButton(condensed: target.width < 88)
+                            .frame(width: target.width, height: target.height)
+                            .position(x: target.midX, y: target.midY)
+                            .zIndex(8)
+                    }
                 }
 
                 // 两个面板共用一套尺寸和遮罩。真机初启不依赖过渡动画完成才能点击。
@@ -151,6 +145,8 @@ struct CameraView: View {
             }
             .allowsHitTesting(!camera.reframeCapture.suspended && !simulated)
             .onChange(of: controls, initial: true) { _, placement in
+                ui.meteringInput.cancel()
+                ui.shutterContacts.invalidate()
                 ui.controls = placement
                 settlePiP(in: placement)
             }
@@ -383,6 +379,8 @@ struct CameraView: View {
             }
             }
             .frame(width: canvas.size.width, height: canvas.size.height)
+            .clipped()
+            .contentShape(Rectangle())
             .position(x: canvas.midX, y: canvas.midY)
         }
         // 尺寸变化（= 界面旋转）时：同步相机方向 + 把小窗偏移 clamp 回屏内。
@@ -453,19 +451,44 @@ struct CameraView: View {
             : (landscape ? canvas.height : canvas.height / 2)
     }
 
-    // MARK: - 三键控制层
+    // MARK: - 画内快门与画外模式栏
 
-    private func controlOverlay(_ controls: CaptureControlLayout) -> some View {
-        ZStack {
-            sideButton(settings: false).position(controls.function)
+    private var canChooseOutput: Bool {
+        camera.captureAccessReady && !camera.orientationLocked && !ui.countdown.active &&
+            !presentingPanel && !ui.showingPendingRecordings && !ui.showingReframe &&
+            !camera.reframeCapture.suspended
+    }
+
+    private func controlOverlay(_ controls: CaptureControlLayout, overlay: CaptureOverlayLayout) -> some View {
+        let hidden = compact || ui.countdown.active
+        return ZStack {
             shutter.position(controls.shutter)
-            sideButton(settings: true).position(controls.settings)
+            if !hidden {
+                panelButton(settings: false).position(controls.function)
+                CaptureOutputControl(frame: controls.modeFrame, landscape: controls.landscape,
+                                     selected: camera.mode, locked: !canChooseOutput) { mode in
+                    guard canChooseOutput, mode != camera.mode else { return }
+                    ui.meteringInput.cancel()
+                    camera.setMode(mode)
+                }
+                swapButton(controls).position(controls.swap)
+                if !presentingPanel {
+                    panelButton(settings: true)
+                        .position(x: overlay.settings.midX, y: overlay.settings.midY)
+                    if camera.captureAccessReady && !camera.isRecording {
+                        formatMenu
+                            .frame(width: overlay.primary.width, height: overlay.primary.height)
+                            .position(x: overlay.primary.midX, y: overlay.primary.midY)
+                    }
+                }
+            }
         }
     }
 
-    private func sideButton(settings: Bool) -> some View {
-        let hidden = compact || ui.countdown.active
-        return GlassIconButton(systemImage: settings ? "gearshape.fill" : "rectangle.split.2x1") {
+    private func panelButton(settings: Bool) -> some View {
+        GlassIconButton(systemImage: settings ? "ellipsis" : "slider.horizontal.3",
+                        size: settings ? 44 : CaptureControlLayout.buttonDiameter) {
+            guard !ui.countdown.active, !compact else { return }
             ui.meteringInput.cancel()
             withAnimation(.spring(response: 0.38, dampingFraction: 0.85)) {
                 ui.showingFunction = !settings && !ui.showingFunction
@@ -474,9 +497,67 @@ struct CameraView: View {
         }
         .accessibilityLabel(settings ? "设置" : "功能")
         .accessibilityAddTraits((settings ? ui.showingSettings : ui.showingFunction) ? .isSelected : [])
-        .opacity(hidden ? 0 : 1)
-        .allowsHitTesting(!hidden)
-        .accessibilityHidden(hidden)
+    }
+
+    private func swapButton(_ controls: CaptureControlLayout) -> some View {
+        let pip = camera.layout == .pictureInPicture
+        let enabled = !presentingPanel && camera.captureAccessReady && !ui.countdown.active &&
+            (pip ? camera.canEditPiP : canChooseOutput)
+        return GlassIconButton(systemImage: pip ? "arrow.triangle.2.circlepath" : PreviewLayout.pictureInPicture.systemImage) {
+            guard camera.captureAccessReady, !ui.countdown.active, !presentingPanel else { return }
+            ui.meteringInput.cancel()
+            if pip && camera.layout == .pictureInPicture {
+                swapPiPSlots(in: controls)
+            } else if !pip && camera.layout == .split && canChooseOutput {
+                // 分屏合成器固定 A 在上/左，不能只交换预览。
+                camera.setLayout(.pictureInPicture)
+            }
+        }
+        .accessibilityLabel(pip ? "交换主副画面" : "切回画中画")
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.46)
+    }
+
+    private var formatMenu: some View {
+        let preset = camera.preset
+        return Menu {
+            ForEach(ResolutionPreset.allCases) { option in
+                let title = "\(option.displayName) · \(option.frameRateText)"
+                Button {
+                    guard canChooseOutput, camera.presetAvailability[option] == true else { return }
+                    ui.meteringInput.cancel()
+                    camera.setPreset(option)
+                } label: {
+                    if option == preset { Label(title, systemImage: "checkmark") } else { Text(title) }
+                }
+                .disabled(camera.presetAvailability[option] != true)
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Text(preset.displayName)
+                HStack(alignment: .firstTextBaseline, spacing: 2) {
+                    Text("\(preset.fps)")
+                    Text("FPS").font(.system(size: 9, weight: .medium))
+                }
+                if camera.dolbyVisionEnabled {
+                    Text("HDR").font(.system(size: 10, weight: .bold)).foregroundStyle(.yellow)
+                }
+            }
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(.white)
+            .lineLimit(1)
+            .minimumScaleFactor(0.84)
+            .padding(.horizontal, 10)
+            .frame(height: 34)
+            .glassCapsule()
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .accessibilityLabel("视频格式")
+        .accessibilityValue("\(preset.displayName)，每秒 \(preset.fps) 帧" + (camera.dolbyVisionEnabled ? "，HDR" : ""))
+        .disabled(!canChooseOutput)
     }
 
     private var shutter: some View {
@@ -541,70 +622,74 @@ struct CameraView: View {
         camera.startRecording()
     }
 
-    /// 录制中的红色计时（原生相机风格：红底圆角矩形 + 白色数字）
-    /// 修复两个问题：
-    ///  1. 之前玻璃胶囊在黑背景上渲染成半透明看不清 → 改红底不透明；
-    ///  2. 顶部 .padding(14) 会被灵动岛/刘海遮住 → 用真实窗口安全区偏移。
-    ///     注意不能读 GeometryReader 的 safeAreaInsets：CameraView 外层
-    ///     ignoresSafeArea 后该值恒为 0，必须从 UIWindow 取。
+    /// 读同一录制时钟。顶部时间也保留轻点切换精简界面的入口。
     @ViewBuilder
-    private func recordingTimerView() -> some View {
+    private func recordingTimerView(in frame: CGRect, controls: CaptureControlLayout) -> some View {
         if camera.isRecording {
+            let title = timeString(camera.recordingElapsed)
+            let centered = presentingPanel || frame.isEmpty
             Button {
                 ui.meteringInput.cancel()
                 dismissAllPanels()
                 ui.compactOverride = !compact
             } label: {
-                HStack(spacing: 6) {
-                    Circle().fill(.white).frame(width: 7, height: 7)
-                    Text(timeString(camera.recordingElapsed))
-                        .font(.system(size: 15, weight: .semibold, design: .monospaced))
-                        .monospacedDigit()
-                    Image(systemName: compact ? "eye" : "eye.slash").font(.caption)
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(Color.red, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
+                Text(title)
+                    .font(.system(size: 17, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.76)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Color.red, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .frame(width: centered ? 112 : frame.width, height: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("已录制 \(timeString(camera.recordingElapsed))")
+            .accessibilityLabel("已录制 \(title)")
             .accessibilityHint(compact ? "显示拍摄控件" : "隐藏非必要控件")
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .padding(.top, max(windowInsets.top, 6))
+            .position(x: centered ? controls.canvas.midX : frame.midX,
+                      y: centered ? max(8, windowInsets.top + 4) + 22 : frame.midY)
             .zIndex(11)
         }
     }
 
     /// 录制中只显示数量，避免打开分享或恢复弹窗后遮挡快门。
     @ViewBuilder
-    private func pendingRecordingsButton() -> some View {
+    private func pendingRecordingsButton(condensed: Bool) -> some View {
         let locked = camera.orientationLocked || ui.countdown.active
+        let count = camera.pendingVideoURLs.count
         Group {
             if locked {
-                Label("\(camera.pendingVideoURLs.count)", systemImage: "tray.and.arrow.down.fill")
+                Label("\(count)", systemImage: "tray.and.arrow.down.fill")
                     .allowsHitTesting(false)
             } else {
                 Button {
                     guard !camera.orientationLocked && !ui.countdown.active else { return }
+                    ui.meteringInput.cancel()
                     ui.showingPendingRecordings = true
                 } label: {
-                    Label("待保存 \(camera.pendingVideoURLs.count)", systemImage: "tray.and.arrow.down.fill")
-                        .padding(.horizontal, 12)
+                    Group {
+                        if condensed {
+                            Image(systemName: "tray.and.arrow.down.fill")
+                        } else {
+                            Label("待保存 \(count)", systemImage: "tray.and.arrow.down.fill")
+                        }
+                    }
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.70)
+                        .padding(.horizontal, 9)
                         .padding(.vertical, 8)
                         .glassCapsule()
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
             }
         }
         .font(.system(size: 13, weight: .semibold))
         .foregroundStyle(.white)
-        .padding(.top, locked ? 8 : 0)
-        .accessibilityLabel("有 \(camera.pendingVideoURLs.count) 段待保存视频")
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .padding(.top, max(windowInsets.top + 6, 12))
-        .padding(.leading, max(16, windowInsets.left + 8))
+        .accessibilityLabel("有 \(count) 段待保存视频")
     }
 
     private var windowInsets: UIEdgeInsets {
@@ -618,26 +703,26 @@ struct CameraView: View {
     }
 
     @ViewBuilder
-    private func cameraStatus(controls: CaptureControlLayout, height: CGFloat) -> some View {
-        let isLandscape = controls.landscape
-        let left = camera.layout == .pictureInPicture && camera.pipFraming.composition.center.x > 0.5
-        let inset = windowInsets
-        // 横屏两侧常有取景区外的黑边，状态和警告都从画布内侧开始排版。
-        let leading = max(controls.canvas.minX + 16, inset.left + 8)
-        let trailing = max(controls.canvas.minX + 16, isLandscape ? max(18, inset.right) + 96 : inset.right + 8)
-        let bottom = isLandscape ? max(inset.bottom, 24) : CapturePanelLayout.bottomBarInset(inset) + 90
-        let centerY = controls.center(of: camera.pipFraming).y
-        let liftStatus = camera.layout == .pictureInPicture &&
-            centerY > height - bottom - 96 && centerY < height - bottom + 28
-        MicrophoneMeterView(meter: camera.microphoneMeter, compact: compact,
-                            allowSettings: !camera.orientationLocked && !ui.countdown.active, alignLeft: left)
-            .frame(maxWidth: .infinity, maxHeight: .infinity,
-                   alignment: left ? .topLeading : .topTrailing)
-            .padding(.top, max(inset.top + 48, 54))
-            .padding(.leading, leading)
-            .padding(.trailing, trailing)
-            .zIndex(7)
+    private func cameraStatus(controls: CaptureControlLayout, overlay: CaptureOverlayLayout) -> some View {
+        let audio = overlay.meter
+        let storage = overlay.storage
+        let canvas = controls.canvas
+        let low = camera.recordingStorage.snapshot.isLow
+        let warning = camera.degradationBanner != nil || camera.recordingProgressHint != nil ||
+            camera.pressureHint != nil || low
+        if !audio.isEmpty {
+            MicrophoneMeterView(meter: camera.microphoneMeter, compact: compact,
+                                allowSettings: !camera.orientationLocked && !ui.countdown.active,
+                                alignLeft: audio.midX < canvas.midX, condensed: audio.width < 88)
+                .dynamicTypeSize(...DynamicTypeSize.large)
+                .frame(width: audio.width, height: audio.height)
+                .position(x: audio.midX, y: audio.midY)
+                .zIndex(7)
+        }
 
+        // 重要警告独占较宽区域，给快门留出完整热区。普通状态仅显示剩余可录时间。
+        let area = warning ? noticeArea(in: controls) : storage
+        let hideEstimate = !warning && storage.isEmpty
         VStack(alignment: .leading, spacing: 4) {
             if let message = camera.degradationBanner {
                 Text(message)
@@ -648,17 +733,26 @@ struct CameraView: View {
             }
             if let hint = camera.recordingProgressHint { warningBadge(hint) }
             if let warning = camera.pressureHint { warningBadge(warning) }
-            if !compact || camera.recordingStorage.snapshot.isLow {
-                RecordingStorageView()
+            if !compact || low {
+                RecordingStorageView(condensed: !warning && area.width < 88)
             }
         }
+        .dynamicTypeSize(...DynamicTypeSize.large)
         .allowsHitTesting(false)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: liftStatus ? .topLeading : .bottomLeading)
-        .padding(.leading, leading)
-        .padding(.trailing, trailing)
-        .padding(.top, liftStatus ? max(114, inset.top + 108) : 0)
-        .padding(.bottom, liftStatus ? 0 : bottom)
+        .frame(width: area.width, height: area.height, alignment: .bottomLeading)
+        .opacity(hideEstimate ? 0 : 1)
+        .accessibilityHidden(hideEstimate)
+        .position(x: area.midX, y: area.midY)
         .zIndex(7)
+    }
+
+    private func noticeArea(in controls: CaptureControlLayout) -> CGRect {
+        let canvas = controls.canvas
+        let clearance = CaptureControlLayout.shutterDiameter / 2 + 10
+        let x = canvas.minX + 12, y = canvas.minY + 56
+        let endX = controls.landscape ? controls.shutter.x - clearance : canvas.maxX - 12
+        let endY = controls.landscape ? canvas.maxY - 10 : controls.shutter.y - clearance
+        return CGRect(x: x, y: y, width: max(0, endX - x), height: max(0, endY - y))
     }
 
     private func warningBadge(_ message: String) -> some View {
@@ -671,19 +765,16 @@ struct CameraView: View {
     }
 
     /// 首次拒绝后保留非拍摄入口，前台恢复时重新读取授权。系统限制无法在应用设置解除。
-    private func permissionNotice(_ issue: String, isLandscape: Bool) -> some View {
-        let inset = windowInsets
+    private func permissionNotice(_ issue: String, controls: CaptureControlLayout) -> some View {
+        let area = noticeArea(in: controls)
         return CapturePermissionNotice(issue: issue, restricted: camera.isPermissionRestricted)
-            .padding(.top, max(12, inset.top) + (camera.pendingVideoURLs.isEmpty ? 0 : 50))
-            .padding(.bottom, isLandscape ? max(inset.bottom, 12) : CapturePanelLayout.bottomBarInset(inset) + 92)
-            .padding(.leading, inset.left + 16)
-            .padding(.trailing, isLandscape ? CapturePanelLayout.sideBarInset(inset) + 94 : inset.right + 16)
+            .frame(width: area.width, height: area.height)
+            .position(x: area.midX, y: area.midY)
             .zIndex(7)
     }
 
-    /// 秒表格式化 mm:ss
     private func timeString(_ interval: TimeInterval) -> String {
         let total = Int(interval)
-        return String(format: "%02d:%02d", total / 60, total % 60)
+        return String(format: "%02d:%02d:%02d", total / 3600, (total / 60) % 60, total % 60)
     }
 }

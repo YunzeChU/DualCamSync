@@ -29,17 +29,16 @@ struct CapturePanelLayout {
     let landscape: Bool
     let shadeStart: CGFloat
 
-    static func bottomBarInset(_ insets: UIEdgeInsets) -> CGFloat { CaptureControlLayout.bottomOffset(insets.bottom) }
-    static func sideBarInset(_ insets: UIEdgeInsets) -> CGFloat { CaptureControlLayout.sideOffset(insets.right) }
-
     init(size: CGSize, insets: UIEdgeInsets, recording: Bool) {
-        landscape = size.width > size.height
+        let controls = CaptureControlLayout(size: size, insets: insets)
+        landscape = controls.landscape
+        let clearance = CaptureControlLayout.shutterDiameter / 2 + 8
         let top = max(8, insets.top + 4) + (recording ? 46 : 0)
         let leading = max(4, insets.left + 4)
-        let trailing = landscape ? Self.sideBarInset(insets) + 94 : max(4, insets.right + 4)
-        let bottom = landscape ? max(12, insets.bottom + 6) : Self.bottomBarInset(insets) + 94
-        let areaWidth = max(0, size.width - leading - trailing)
-        let areaHeight = max(0, size.height - top - bottom)
+        let endX = landscape ? controls.shutter.x - clearance : size.width - max(4, insets.right + 4)
+        let endY = landscape ? size.height - max(12, insets.bottom + 6) : controls.shutter.y - clearance
+        let areaWidth = max(0, endX - leading)
+        let areaHeight = max(0, endY - top)
         let width = min(374, areaWidth)
         let height = min(600, areaHeight)
         let x = leading + (areaWidth - width) * (landscape ? 1 : 0.5)

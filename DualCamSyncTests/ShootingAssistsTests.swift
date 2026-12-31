@@ -1,5 +1,9 @@
 import XCTest
 import UIKit
+#if DEBUG && targetEnvironment(simulator)
+import AVFoundation
+import SwiftUI
+#endif
 @testable import DualCamSync
 
 extension XCTestCase {
@@ -104,6 +108,61 @@ final class ShootingAssistsTests: XCTestCase {
         XCTAssertTrue(input.owns(other))
     }
 
+    func testShutterRejectsLeavingTheCircleEvenIfTheFingerReturns() {
+        let bounds = CGRect(x: 0, y: 0, width: 84, height: 84)
+        let edge = CGPoint(x: 82, y: 42)
+        let outside = CGPoint(x: 85, y: 42)
+        var path = ShutterTapPath()
+        XCTAssertFalse(path.begin(at: CGPoint(x: 2, y: 2), in: bounds))
+        XCTAssertFalse(path.finish(at: edge, in: bounds))
+        XCTAssertTrue(path.begin(at: edge, in: bounds))
+        // 只移动 3 pt 就已越出外圈，不能因为位移小或手指移回来而恢复为轻点。
+        XCTAssertFalse(path.move(to: outside, in: bounds))
+        XCTAssertFalse(path.move(to: edge, in: bounds))
+        XCTAssertFalse(path.finish(at: edge, in: bounds))
+        XCTAssertTrue(path.begin(at: edge, in: bounds))
+        XCTAssertFalse(path.finish(at: outside, in: bounds))
+        XCTAssertTrue(path.begin(at: edge, in: bounds))
+        XCTAssertTrue(path.finish(at: edge, in: bounds))
+    }
+
+    func testShutterRejectsLongTravelInsideCircleIncludingFastSwipeWithoutMove() {
+        let bounds = CGRect(x: 0, y: 0, width: 84, height: 84)
+        let left = CGPoint(x: 8, y: 42)
+        let right = CGPoint(x: 76, y: 42)
+        var path = ShutterTapPath()
+        XCTAssertTrue(path.begin(at: left, in: bounds))
+        XCTAssertTrue(path.move(to: CGPoint(x: 18, y: 42), in: bounds))
+        // 每两帧只移 10 pt，累计离起点已达 20 pt。
+        XCTAssertFalse(path.move(to: CGPoint(x: 28, y: 42), in: bounds))
+        XCTAssertFalse(path.finish(at: left, in: bounds))
+        XCTAssertTrue(path.begin(at: left, in: bounds))
+        XCTAssertFalse(path.finish(at: right, in: bounds))
+        XCTAssertTrue(path.begin(at: right, in: bounds))
+        XCTAssertFalse(path.move(to: left, in: bounds))
+        XCTAssertFalse(path.finish(at: right, in: bounds))
+    }
+
+    func testShutterAllowsTapJitterAndResetsAfterCancellation() {
+        let bounds = CGRect(x: 0, y: 0, width: 84, height: 84)
+        let center = CGPoint(x: 42, y: 42)
+        var path = ShutterTapPath()
+        XCTAssertTrue(path.begin(at: center, in: bounds))
+        path.cancel()
+        XCTAssertFalse(path.finish(at: center, in: bounds))
+        XCTAssertTrue(path.begin(at: center, in: bounds))
+        XCTAssertTrue(path.move(to: CGPoint(x: 44, y: 39), in: bounds))
+        XCTAssertTrue(path.finish(at: CGPoint(x: 40, y: 43), in: bounds))
+        XCTAssertFalse(path.finish(at: center, in: bounds))
+        XCTAssertEqual(ShutterTapPath.maximumTravel, 14)
+        XCTAssertTrue(path.begin(at: center, in: bounds))
+        XCTAssertTrue(path.finish(at: CGPoint(x: 56, y: 42), in: bounds))
+        XCTAssertTrue(path.begin(at: center, in: bounds))
+        XCTAssertFalse(path.finish(at: CGPoint(x: 56.1, y: 42), in: bounds))
+        XCTAssertTrue(path.begin(at: center, in: bounds))
+        XCTAssertFalse(path.finish(at: CGPoint(x: 52, y: 52), in: bounds))
+    }
+
     func testDisabledByDefaultAndPersistsOnlyChosenAssists() throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -187,3 +246,173 @@ final class ShootingAssistsTests: XCTestCase {
         XCTAssertNil(LevelReading.project(x: 0, y: 1, orientation: .unknown))
     }
 }
+
+#if DEBUG && targetEnvironment(simulator)
+/// 挂载真实的快门和取景容器。预览层不连接摄像头，测试不会启动会话或写入相册。
+final class CaptureSurfaceTests: XCTestCase {
+    @MainActor
+    private func withSurface<V: View>(_ content: V, size: CGSize,
+                                      check: (UIView) throws -> Void) async throws {
+        let bounds = CGRect(origin: .zero, size: size)
+        let host = UIHostingController(rootView: content.frame(width: size.width, height: size.height))
+        host.safeAreaRegions = []
+        let window = captureTestWindow(bounds: bounds)
+        let container = UIViewController()
+        window.rootViewController = container
+        container.addChild(host)
+        let surface = try XCTUnwrap(host.view)
+        surface.autoresizingMask = []
+        surface.frame = bounds
+        container.view.addSubview(surface)
+        host.didMove(toParent: container)
+        window.isHidden = false
+        defer {
+            window.isHidden = true
+            host.willMove(toParent: nil)
+            surface.removeFromSuperview()
+            host.removeFromParent()
+            window.rootViewController = nil
+        }
+        container.view.layoutIfNeeded()
+        await Task.yield()
+        surface.frame = bounds
+        surface.setNeedsLayout()
+        surface.layoutIfNeeded()
+        try check(surface)
+    }
+
+    @MainActor
+    private func descendants<T: UIView>(_ type: T.Type, in root: UIView) -> [T] {
+        var result: [T] = []
+        for child in root.subviews {
+            if let match = child as? T { result.append(match) }
+            result.append(contentsOf: descendants(type, in: child))
+        }
+        return result
+    }
+
+    @MainActor
+    func testShutterHitCircleAndActivationDuringStartupRecordingAndFinalization() async throws {
+        // 等待首帧期间录制已经开始，仍要能手动停止。录制前准备和收尾则禁止重复触发。
+        let states: [(recording: Bool, starting: Bool, finishing: Bool, enabled: Bool)] = [
+            (false, false, false, true), (false, true, false, false),
+            (true, true, false, true), (true, false, false, true), (false, false, true, false)
+        ]
+        for state in states {
+            var activations = 0
+            let shutter = ShutterButton(input: MeteringInput(), history: ShutterContactHistory(),
+                                        isRecording: state.recording, isFinalizing: state.finishing,
+                                        isStarting: state.starting, canStart: !state.recording,
+                                        delay: .off, countingDown: false) { activations += 1 }
+            try await withSurface(shutter, size: CGSize(width: 120, height: 120)) { root in
+                let button = try XCTUnwrap(descendants(UIButton.self, in: root).first)
+                XCTAssertEqual(button.bounds.size, CGSize(width: 84, height: 84))
+                XCTAssertEqual(button.isEnabled, state.enabled)
+                for point in [CGPoint(x: 1, y: 42), CGPoint(x: 83, y: 42),
+                              CGPoint(x: 42, y: 1), CGPoint(x: 42, y: 83)] {
+                    XCTAssertTrue(button.point(inside: point, with: nil))
+                }
+                XCTAssertFalse(button.point(inside: CGPoint(x: 1, y: 1), with: nil))
+                XCTAssertEqual(button.accessibilityActivate(), state.enabled)
+                XCTAssertEqual(activations, state.enabled ? 1 : 0)
+            }
+        }
+    }
+
+    @MainActor
+    func testMeteringAndShutterStayAlignedWithTheActualPortraitAndLandscapePreview() async throws {
+        let screens: [(CGSize, UIEdgeInsets)] = [
+            (CGSize(width: 320, height: 568), .zero),
+            (CGSize(width: 874, height: 402), UIEdgeInsets(top: 20, left: 62, bottom: 20, right: 62)),
+            (CGSize(width: 440, height: 956), UIEdgeInsets(top: 62, left: 0, bottom: 34, right: 0)),
+            (CGSize(width: 852, height: 393), UIEdgeInsets(top: 0, left: 59, bottom: 21, right: 0))
+        ]
+        for (size, insets) in screens {
+            for recording in [false, true] {
+                try await verifySurface(size: size, insets: insets, recording: recording, split: false)
+            }
+            try await verifySurface(size: size, insets: insets, recording: false, split: true)
+        }
+    }
+
+    @MainActor
+    private func verifySurface(size: CGSize, insets: UIEdgeInsets, recording: Bool, split: Bool) async throws {
+        let controls = CaptureControlLayout(size: size, insets: insets)
+        let camera = CameraManager(previewOnly: true)
+        camera.configureLensPreviewForTesting()
+        camera.mode = .composite
+        camera.layout = split ? .split : .pictureInPicture
+        camera.interfaceOrientation = controls.landscape ? .landscapeLeft : .portrait
+        camera.isRecording = recording
+        let ui = CameraUIState(assists: ShootingAssists(defaults: nil))
+        let a = AVCaptureVideoPreviewLayer(sessionWithNoConnection: camera.session)
+        let b = AVCaptureVideoPreviewLayer(sessionWithNoConnection: camera.session)
+        let screen = CameraView(previewing: camera, ui: ui, insets: insets) { slot in
+            let preview = PreviewLayerView(layer: slot == .a ? a : b, onMount: {})
+            let meter = PreviewMeteringSurface(camera: camera, slot: slot, input: ui.meteringInput,
+                enabled: true, generation: camera.previewGeneration, orientation: camera.interfaceOrientation,
+                countingDown: false, recording: recording, layout: camera.layout)
+            return AnyView(preview.overlay {
+                if split || slot == camera.pipFraming.primarySlot { meter }
+            })
+        }
+        try await withSurface(screen, size: size) { root in
+            let label = recording ? "停止录制" : "开始录制"
+            let button = try XCTUnwrap(descendants(UIButton.self, in: root).first { $0.accessibilityLabel == label })
+            let target = button.convert(button.bounds, to: root)
+            XCTAssertEqual(target.midX, controls.shutter.x, accuracy: 0.6)
+            XCTAssertEqual(target.midY, controls.shutter.y, accuracy: 0.6)
+            XCTAssertTrue(controls.canvas.contains(target))
+            let meters = descendants(PreviewMeteringSurface.Surface.self, in: root)
+            XCTAssertEqual(meters.count, split ? 2 : 1)
+            for meter in meters {
+                let preview = meter.slot == .a ? a : b
+                var frame = controls.canvas
+                if split {
+                    let axis: CGRectEdge = controls.landscape ? .minXEdge : .minYEdge
+                    let half = (controls.landscape ? frame.width : frame.height) / 2
+                    let parts = frame.divided(atDistance: half, from: axis)
+                    frame = meter.slot == .a ? parts.slice : parts.remainder
+                }
+                verifyMeter(meter, preview: preview, in: root, frame: frame, bar: controls.controlsFrame)
+            }
+            if !split {
+                // 模拟画面禁用真实触摸，直接调用小窗手势的轻点回调，检查实际构图和录制状态。
+                let pip = try XCTUnwrap(descendants(PiPInteractionSurface.TouchView.self, in: root).first)
+                let initial = camera.pipFraming
+                pip.onTap()
+                XCTAssertEqual(camera.pipFraming.primarySlot, .b)
+                XCTAssertEqual(camera.pipFraming.composition, initial.composition)
+                pip.onTap()
+                XCTAssertEqual(camera.pipFraming, initial)
+            }
+            XCTAssertEqual(camera.isRecording, recording)
+            XCTAssertFalse(camera.session.isRunning)
+        }
+    }
+
+    @MainActor
+    private func verifyMeter(_ meter: PreviewMeteringSurface.Surface, preview: AVCaptureVideoPreviewLayer,
+                             in root: UIView, frame: CGRect, bar: CGRect) {
+        let stripPoint = CGPoint(x: bar.midX, y: bar.midY)
+        XCTAssertFalse(meter.point(inside: meter.convert(stripPoint, from: root), with: nil))
+        let meterFrame = meter.convert(meter.bounds, to: root)
+        XCTAssertEqual(meterFrame.minX, frame.minX, accuracy: 0.6)
+        XCTAssertEqual(meterFrame.minY, frame.minY, accuracy: 0.6)
+        XCTAssertEqual(meterFrame.maxX, frame.maxX, accuracy: 0.6)
+        XCTAssertEqual(meterFrame.maxY, frame.maxY, accuracy: 0.6)
+        XCTAssertNotNil(preview.superlayer)
+        XCTAssertEqual(preview.videoGravity, .resizeAspectFill)
+        let points = [CGPoint(x: frame.minX + 2, y: frame.minY + 2),
+                      CGPoint(x: frame.midX, y: frame.midY),
+                      CGPoint(x: frame.maxX - 2, y: frame.maxY - 2)]
+        for screenPoint in points {
+            let local = meter.convert(screenPoint, from: root)
+            XCTAssertTrue(meter.point(inside: local, with: nil))
+            let layerPoint = preview.convert(local, from: meter.layer)
+            XCTAssertEqual(layerPoint.x, screenPoint.x - frame.minX, accuracy: 0.6)
+            XCTAssertEqual(layerPoint.y, screenPoint.y - frame.minY, accuracy: 0.6)
+        }
+    }
+}
+#endif

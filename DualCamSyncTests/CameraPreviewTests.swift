@@ -8,7 +8,8 @@ import XCTest
 extension XCTestCase {
     /// 只绘制测试传入的 SwiftUI 树。固定子控制器尺寸不会改变宿主的界面方向或截取其他窗口。
     @MainActor
-    func attachDCSPreview<V: View>(_ view: V, named name: String, size: CGSize) async throws {
+    @discardableResult
+    func attachDCSPreview<V: View>(_ view: V, named name: String, size: CGSize) async throws -> UIImage {
         let bounds = CGRect(origin: .zero, size: size)
         let host = UIHostingController(rootView: view
             .environment(\.locale, Locale(identifier: "zh_CN"))
@@ -65,6 +66,7 @@ extension XCTestCase {
         attachment.name = "DCSPreview-\(name).png"
         attachment.lifetime = .keepAlways
         add(attachment)
+        return image
     }
 
     @MainActor
@@ -97,23 +99,25 @@ extension XCTestCase {
 final class CameraPreviewTests: XCTestCase {
     @MainActor
     func testPortraitScreens() async throws {
-        try await capture("MainPortrait")
-        try await capture("FunctionPortrait", panel: .function)
-        try await capture("SettingsPortrait", panel: .settings)
+        try await capture("MainPortrait", device: .pro)
+        try await capture("RecordingPortrait", device: .proMax, recording: true)
+        try await capture("FunctionPortrait", device: .pro, panel: .function)
+        try await capture("SettingsPortrait", device: .pro, panel: .settings)
         try await capture("PermissionDenied", denied: true)
     }
 
     @MainActor
     func testLandscapeScreens() async throws {
-        try await capture("FunctionLandscape", landscape: true, panel: .function)
-        try await capture("SettingsLandscape", landscape: true, panel: .settings, mode: .composite)
-        try await capture("RecordingLandscape", landscape: true, recording: true)
+        try await capture("MainLandscape", landscape: true, device: .proMax)
+        try await capture("FunctionLandscape", landscape: true, device: .pro, panel: .function)
+        try await capture("SettingsLandscape", landscape: true, device: .pro, panel: .settings, mode: .composite)
+        try await capture("RecordingLandscape", landscape: true, recording: true, warnings: true)
     }
 
     @MainActor
     func testCompactScreens() async throws {
-        try await capture("SmallLargeText", small: true, panel: .function, type: .accessibility1)
-        try await capture("SmallLandscape", landscape: true, small: true, panel: .settings)
+        try await capture("SmallLargeText", device: .compact, panel: .function, type: .accessibility1)
+        try await capture("SmallLandscape", landscape: true, device: .compact, panel: .settings)
     }
 
     @MainActor
@@ -126,13 +130,14 @@ final class CameraPreviewTests: XCTestCase {
     @MainActor
     func testShutterClearance() async throws {
         let size = CGSize(width: 375, height: 667)
-        let controls = CaptureControlLayout(size: size)
+        let controls = CaptureControlLayout(size: size, insets: .zero)
         let camera = CameraManager(previewOnly: true)
         camera.configureLensPreviewForTesting()
         var overlap = PiPFraming()
         overlap.composition.appearance.form = .circle
         overlap.composition.widthFraction = PiPComposition.minimumWidthFraction
-        overlap.composition.center = CGPoint(x: 0.5, y: (579 - controls.canvas.minY) / controls.canvas.height)
+        overlap.composition.center = CGPoint(x: (controls.shutter.x - controls.canvas.minX) / controls.canvas.width,
+                                             y: (controls.shutter.y - controls.canvas.minY) / controls.canvas.height)
         camera.setPiPFraming(overlap, in: controls.canvas.size)
         camera.isRecording = true
         camera.recordingElapsed = 12
@@ -140,7 +145,8 @@ final class CameraPreviewTests: XCTestCase {
         let screen = CameraView(previewing: camera, ui: ui, insets: .zero) { slot in
             AnyView(SyntheticLandscape(slot: slot))
         }
-        try await attachDCSPreview(screen, named: "ShutterClearance", size: size)
+        let image = try await attachDCSPreview(screen, named: "ShutterClearance", size: size)
+        try checkShutter(in: image, controls: controls, recording: true, name: "ShutterClearance")
         XCTAssertNotEqual(camera.pipFraming, overlap)
         XCTAssertEqual(camera.pipFraming, controls.settled(overlap))
         let bottom = controls.canvas.minY + camera.pipFraming.composition.rect(in: controls.canvas.size).maxY
@@ -153,16 +159,37 @@ final class CameraPreviewTests: XCTestCase {
 
     private enum Panel { case function, settings }
 
+    // Logical view sizes and simulated window insets, independent of the CI host.
+    private enum Device: CaseIterable {
+        case compact, regular, pro, proMax
+
+        func geometry(landscape: Bool) -> (CGSize, UIEdgeInsets) {
+            let portrait: CGSize
+            switch self {
+            case .compact: portrait = CGSize(width: 320, height: 568)
+            case .regular: portrait = CGSize(width: 393, height: 852)
+            case .pro: portrait = CGSize(width: 402, height: 874)
+            case .proMax: portrait = CGSize(width: 440, height: 956)
+            }
+            let size = landscape ? CGSize(width: portrait.height, height: portrait.width) : portrait
+            guard self != .compact else { return (size, .zero) }
+            let notch: CGFloat = self == .regular ? 59 : 62
+            let insets = landscape
+                ? UIEdgeInsets(top: self == .regular ? 0 : 20, left: notch,
+                               bottom: self == .regular ? 21 : 20, right: notch)
+                : UIEdgeInsets(top: notch, left: 0, bottom: 34, right: 0)
+            return (size, insets)
+        }
+    }
+
     @MainActor
-    private func capture(_ name: String, landscape: Bool = false, small: Bool = false,
+    private func capture(_ name: String, landscape: Bool = false, device: Device = .regular,
                          panel: Panel? = nil, type: DynamicTypeSize = .large,
-                         recording: Bool = false, denied: Bool = false, mode: RecordingMode = .dualFiles,
+                         recording: Bool = false, warnings: Bool = false,
+                         denied: Bool = false, mode: RecordingMode = .dualFiles,
                          section: String? = nil, splitGrid: Bool = false) async throws {
-        let portrait = small ? CGSize(width: 320, height: 568) : CGSize(width: 393, height: 852)
-        let size = landscape ? CGSize(width: portrait.height, height: portrait.width) : portrait
-        let insets = small ? UIEdgeInsets.zero : landscape
-            ? UIEdgeInsets(top: 0, left: 59, bottom: 21, right: 59)
-            : UIEdgeInsets(top: 59, left: 0, bottom: 34, right: 0)
+        let (size, insets) = device.geometry(landscape: landscape)
+        let controls = CaptureControlLayout(size: size, insets: insets)
 
         let camera = CameraManager(previewOnly: true)
         if denied {
@@ -177,6 +204,8 @@ final class CameraPreviewTests: XCTestCase {
         if recording {
             camera.isRecording = true
             camera.recordingElapsed = 73
+        }
+        if warnings {
             camera.configurePreviewWarningsForTesting()
             XCTAssertNotNil(camera.recordingProgressHint)
             XCTAssertNotNil(camera.pressureHint)
@@ -190,7 +219,7 @@ final class CameraPreviewTests: XCTestCase {
             var framing = camera.pipFraming
             framing.composition.appearance = PiPAppearance(form: .circle, border: .fine, tint: .gold,
                                                            opacity: 0.85, snapToEdges: true)
-            camera.setPiPFraming(framing, in: CaptureControlLayout(size: size).canvas.size)
+            camera.setPiPFraming(framing, in: controls.canvas.size)
         } else if section == "assists" {
             ui.assists.delay = .five
             ui.assists.grid = true
@@ -204,10 +233,64 @@ final class CameraPreviewTests: XCTestCase {
             AnyView(SyntheticLandscape(slot: slot))
         }
         let view = screen.environment(\.dynamicTypeSize, type).environment(expansion)
-        try await attachDCSPreview(view, named: name, size: size)
+        let image = try await attachDCSPreview(view, named: name, size: size)
+        if panel == nil && !denied && !warnings && !splitGrid {
+            try checkShutter(in: image, controls: controls, recording: recording, name: name)
+        }
         XCTAssertFalse(camera.session.isRunning)
         XCTAssertEqual(camera.isRecording, recording)
         XCTAssertTrue(camera.pendingVideoURLs.isEmpty)
+    }
+
+    private struct RGB: CustomStringConvertible {
+        let red: Int
+        let green: Int
+        let blue: Int
+        var brightest: Int { max(red, green, blue) }
+        var darkest: Int { min(red, green, blue) }
+        var isRed: Bool { red > 145 && red > max(green, blue) + 65 }
+        var description: String { "RGB(\(red), \(green), \(blue))" }
+    }
+
+    /// 在实际导出的图上沿快门中心向下（横屏向右）取样。小片区域求平均，
+    /// 避开描边抗锯齿和玻璃高光。只依赖测试风景图，不会读取相册或屏幕。
+    @MainActor
+    private func checkShutter(in image: UIImage, controls: CaptureControlLayout,
+                              recording: Bool, name: String) throws {
+        let raster = try XCTUnwrap(image.cgImage)
+        let center = controls.shutter
+        let edge = controls.landscape ? controls.canvas.maxX - center.x : controls.canvas.maxY - center.y
+        let radius = CaptureControlLayout.shutterOuterRadius
+        XCTAssertEqual(edge - radius, 16, accuracy: 0.5, "\(name) white ring to canvas edge")
+
+        func sample(_ offset: CGFloat, width: CGFloat = 3) throws -> RGB {
+            let x = center.x + (controls.landscape ? offset : 0)
+            let y = center.y + (controls.landscape ? 0 : offset)
+            let side = (width * image.scale).rounded()
+            let area = CGRect(x: (x * image.scale - side / 2).rounded(),
+                              y: (y * image.scale - side / 2).rounded(), width: side, height: side)
+            let patch = try XCTUnwrap(raster.cropping(to: area), "\(name) missing pixels at \(area)")
+            let format = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+            let context = try XCTUnwrap(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8,
+                                                 bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
+                                                 bitmapInfo: format))
+            context.interpolationQuality = .high
+            context.draw(patch, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            let pixel = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
+            return RGB(red: Int(pixel[0]), green: Int(pixel[1]), blue: Int(pixel[2]))
+        }
+
+        let core = try sample(0, width: 8)
+        let button = try sample(24)
+        let ring = try sample(radius - CaptureControlLayout.shutterStroke / 2, width: 2)
+        let scene = try sample((radius + edge) / 2, width: 4)
+        let bar = try sample(edge + 3.5, width: 2)
+        XCTAssertTrue(core.isRed, "\(name) red shutter center \(center): \(core)")
+        XCTAssertEqual(button.isRed, !recording, "\(name) circle vs. stop square: \(button)")
+        XCTAssertGreaterThan(ring.darkest, 115, "\(name) missing white rim: \(ring)")
+        XCTAssertGreaterThan(scene.brightest, 40, "\(name) viewfinder ends inside shutter: \(scene)")
+        XCTAssertGreaterThan(scene.brightest - scene.darkest, 12, "\(name) missing landscape: \(scene)")
+        XCTAssertLessThan(bar.brightest, 35, "\(name) viewfinder extends into mode bar: \(bar)")
     }
 
     func testScrollHintDescribesOnlyHiddenContentAndIgnoresBottomPadding() {
@@ -220,11 +303,16 @@ final class CameraPreviewTests: XCTestCase {
     }
 
     func testPanelStaysInsideSafeAreaAndClearOfTheShutter() {
-        for size in [CGSize(width: 320, height: 568), CGSize(width: 568, height: 320),
-                     CGSize(width: 393, height: 852), CGSize(width: 852, height: 393)] {
+        var screens = Device.allCases.flatMap { device in
+            [false, true].map { device.geometry(landscape: $0) }
+        }
+        // Preserve the deliberately constrained compact-screen cases as well.
+        for landscape in [false, true] {
+            screens.append((Device.compact.geometry(landscape: landscape).0,
+                            Device.regular.geometry(landscape: landscape).1))
+        }
+        for (size, insets) in screens {
             let landscape = size.width > size.height
-            let insets = landscape ? UIEdgeInsets(top: 0, left: 59, bottom: 21, right: 59)
-                : UIEdgeInsets(top: 59, left: 0, bottom: 34, right: 0)
             for recording in [false, true] {
                 let layout = CapturePanelLayout(size: size, insets: insets, recording: recording)
                 let area = layout.frame

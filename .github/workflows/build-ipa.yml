@@ -96,9 +96,9 @@ jobs:
           from pathlib import Path
           tests = {
               'CameraPreviewTests/testPortraitScreens()':
-                  {'MainPortrait', 'FunctionPortrait', 'SettingsPortrait', 'PermissionDenied'},
+                  {'MainPortrait', 'RecordingPortrait', 'FunctionPortrait', 'SettingsPortrait', 'PermissionDenied'},
               'CameraPreviewTests/testLandscapeScreens()':
-                  {'FunctionLandscape', 'SettingsLandscape', 'RecordingLandscape'},
+                  {'MainLandscape', 'FunctionLandscape', 'SettingsLandscape', 'RecordingLandscape'},
               'CameraPreviewTests/testCompactScreens()': {'SmallLargeText', 'SmallLandscape'},
               'CameraPreviewTests/testShutterClearance()': {'ShutterClearance'},
               'CameraPreviewTests/testExpandedOptionsAndSplitScreen()': {'PiPStyles', 'AssistOptions', 'SplitGrid'},

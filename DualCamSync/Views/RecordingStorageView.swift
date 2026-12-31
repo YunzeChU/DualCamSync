@@ -3,19 +3,16 @@ import UIKit
 
 struct RecordingStorageView: View {
     @Environment(CameraManager.self) private var camera
+    var condensed = false
 
     private var snapshot: RecordingStorageSnapshot {
         #if DEBUG && targetEnvironment(simulator)
         if camera.isLensPreviewForTesting {
-            return RecordingStorageSnapshot(hint: RecordingStorageGuard.durationHint(42 * 60))
+            return RecordingStorageSnapshot(hint: RecordingStorageGuard.durationHint(42 * 60),
+                                            remainingSeconds: 42 * 60)
         }
         #endif
         return camera.recordingStorage.snapshot
-    }
-
-    private var output: String {
-        "\(camera.mode.displayName) · \(camera.preset.displayName) \(camera.preset.fps)" +
-            (camera.dolbyVisionEnabled ? " · HDR" : "")
     }
 
     private func refresh() {
@@ -28,33 +25,28 @@ struct RecordingStorageView: View {
     var body: some View {
         let state = snapshot
         Group {
-            if camera.orientationLocked {
-                Text(state.hint)
-            } else {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) {
-                        Text(output).bold()
-                        Divider().frame(height: 13).overlay(.white.opacity(0.5))
-                        Text(state.hint)
-                    }
-                    .fixedSize()
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(output).bold()
-                        Text(state.hint)
-                    }
-                    .fixedSize(horizontal: false, vertical: true)
+            if condensed && !state.isLow {
+                if let seconds = state.remainingSeconds, seconds.isFinite {
+                    let minutes = Int(min(99_999, max(0, seconds / 60)))
+                    Text(minutes < 1 ? "<1 分" : "\(minutes) 分")
+                        .lineLimit(1).minimumScaleFactor(0.62)
+                } else {
+                    Text("估算中").lineLimit(1)
                 }
+            } else {
+                Text(state.hint)
             }
         }
-        .font(.caption.weight(.medium))
+        .font(condensed ? .system(size: 11, weight: .medium) : .caption.weight(.medium))
         .monospacedDigit()
         .foregroundStyle(.white)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .padding(.horizontal, condensed ? 4 : 10)
+        .padding(.vertical, condensed ? 4 : 6)
         .background(state.isLow ? Color(red: 0.65, green: 0.07, blue: 0.08) : Color.black.opacity(0.70),
                     in: RoundedRectangle(cornerRadius: 10))
         .allowsHitTesting(false)
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(state.hint)
         .task { refresh() }
         .onChange(of: camera.preset) { _, _ in refresh() }
         .onChange(of: camera.mode) { _, _ in refresh() }

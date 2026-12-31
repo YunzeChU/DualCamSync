@@ -14,7 +14,8 @@ final class SettingsPreviewTests: XCTestCase {
         camera.configureLensPreviewForTesting()
         var swapped = PiPFraming()
         swapped.primarySlot = .b
-        camera.setPiPFraming(swapped, in: CaptureControlLayout(size: size).canvas.size)
+        let controls = CaptureControlLayout(size: size, insets: insets)
+        camera.setPiPFraming(controls.settled(swapped), in: controls.canvas.size)
         camera.exposureBias[CameraSlot.b.index] = -0.7
         camera.focusLockState[CameraSlot.b.index] = true
         camera.isRecording = true
